@@ -147,6 +147,9 @@ pub struct Table {
     /// T-SQL: the partitioning columns of the table's and its keys'
     /// partition schemes (`ON scheme (column)`).
     pub partition_cols: Vec<Name>,
+    /// The items are those of an `ALTER TABLE … ADD` (`constraint_item`),
+    /// whose keys take the options of an index built on existing rows.
+    pub added: bool,
 }
 
 type R<T> = Result<T, String>;
@@ -464,6 +467,7 @@ pub fn parse(ts: &[Tok], d: Dialect) -> R<Table> {
         checks: Vec::new(),
         storage: Vec::new(),
         partition_cols: Vec::new(),
+        added: false,
     };
     let mut items = split(&ts[i + 1..end]);
     // SQL Server takes one trailing comma in the column list.
@@ -568,6 +572,15 @@ fn clustering(ts: &[Tok], i: usize, d: Dialect, storage: &mut Vec<String>) -> us
 fn key_tail(ts: &[Tok], mut i: usize, d: Dialect, t: &mut Table) -> R<usize> {
     loop {
         match (d, ts.get(i).map(|t| t.up.as_str())) {
+            // `ONLINE` says whether the table stays usable while the key's
+            // index is built over its rows: only `ALTER TABLE … ADD` takes
+            // it, and it changes nothing the key enforces (as for `CREATE
+            // INDEX`, `ddl.rs`).
+            (Dialect::Tsql, Some("WITH")) if t.added => {
+                let mut allowed = TSQL_INDEX_STORAGE.to_vec();
+                allowed.push("ONLINE");
+                i = storage_options(ts, i, &allowed, &mut t.storage)?
+            }
             (Dialect::Tsql, Some("WITH")) => {
                 i = storage_options(ts, i, TSQL_INDEX_STORAGE, &mut t.storage)?
             }
@@ -702,6 +715,7 @@ pub(super) fn constraint_item(
         checks: Vec::new(),
         storage: Vec::new(),
         partition_cols: Vec::new(),
+        added: true,
     };
     table_constraint(ts, d, &mut t)?;
     // The table's own placement is not in this statement, so what the key's

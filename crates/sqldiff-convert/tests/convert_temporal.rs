@@ -323,11 +323,12 @@ fn key_columns_lose_their_sort_order() {
             "{}",
             c.output
         );
-        assert!(
-            c.output.contains("CONSTRAINT uq UNIQUE (b)"),
-            "{}",
-            c.output
-        );
+        let uq = if to == Dialect::Postgres {
+            "CONSTRAINT uq UNIQUE NULLS NOT DISTINCT (b)"
+        } else {
+            "CONSTRAINT uq UNIQUE (b)"
+        };
+        assert!(c.output.contains(uq), "{}", c.output);
         assert!(rules(&c).contains(&"tsql.key-order"), "{:?}", rules(&c));
     }
 }

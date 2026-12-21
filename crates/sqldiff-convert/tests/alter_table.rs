@@ -133,7 +133,9 @@ fn key_constraints_added_later_lose_clustered_and_sort_order() {
     assert!(!out.contains("CLUSTERED"), "{out}");
     assert!(!out.contains("ASC") && !out.contains("DESC"), "{out}");
     assert!(
-        out.contains("ADD CONSTRAINT UQ_c UNIQUE (c), ADD CONSTRAINT CK_c CHECK (c > 0)"),
+        out.contains(
+            "ADD CONSTRAINT UQ_c UNIQUE NULLS NOT DISTINCT (c), ADD CONSTRAINT CK_c CHECK (c > 0)"
+        ),
         "{out}"
     );
     // Index options (IGNORE_DUP_KEY changes what the key accepts) are refused.
@@ -190,9 +192,51 @@ fn partition_schemes_and_filegroups_are_dropped_from_tables_and_keys() {
         out.contains("CONSTRAINT PK_m PRIMARY KEY (k, d)\n);"),
         "{out}"
     );
-    assert!(out.contains("ADD CONSTRAINT UQ_m UNIQUE (d, k);"), "{out}");
+    assert!(
+        out.contains("ADD CONSTRAINT UQ_m UNIQUE NULLS NOT DISTINCT (d, k);"),
+        "{out}"
+    );
     assert!(
         c.units.iter().all(|u| u.status != Status::NotConverted),
         "{out}"
     );
+}
+
+/// A T-SQL UNIQUE constraint holds one NULL; PostgreSQL's needs NULLS NOT
+/// DISTINCT for that, wherever the constraint is written. Db2 for i output
+/// is left as it was.
+#[test]
+fn pg_unique_constraints_get_nulls_not_distinct() {
+    let src = "CREATE TABLE dbo.u (a int NOT NULL, b int NULL, c int NULL UNIQUE, CONSTRAINT uq UNIQUE NONCLUSTERED (b ASC) WITH (PAD_INDEX = OFF) ON [PRIMARY])
+GO
+ALTER TABLE dbo.u ADD CONSTRAINT uq2 UNIQUE NONCLUSTERED (a ASC, b ASC) WITH (PAD_INDEX = OFF, ONLINE = OFF)
+GO
+ALTER TABLE dbo.u ADD CONSTRAINT pk PRIMARY KEY (a)
+GO
+";
+    let c = convert(src, Dialect::Tsql, Dialect::Postgres).unwrap();
+    for want in [
+        "c integer NULL UNIQUE NULLS NOT DISTINCT,",
+        "CONSTRAINT uq UNIQUE NULLS NOT DISTINCT (b)",
+        "ADD CONSTRAINT uq2 UNIQUE NULLS NOT DISTINCT (a, b)",
+        "ADD CONSTRAINT pk PRIMARY KEY (a)",
+    ] {
+        assert!(c.output.contains(want), "{want}:\n{}", c.output);
+    }
+    assert_eq!(
+        c.output.matches("NULLS NOT DISTINCT").count(),
+        3,
+        "{}",
+        c.output
+    );
+    for u in &c.units {
+        assert!(u.status < Status::NotConverted, "{:?}", u.notes);
+        assert!(
+            !u.notes.iter().any(|n| n.rule == "equiv.unique-nulls"),
+            "{:?}",
+            u.notes
+        );
+    }
+    let d = convert(src, Dialect::Tsql, Dialect::Db2i).unwrap();
+    assert!(!d.output.contains("NULLS NOT DISTINCT"), "{}", d.output);
 }
