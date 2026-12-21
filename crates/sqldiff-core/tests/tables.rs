@@ -550,3 +550,95 @@ fn arithmetic_computed_columns_take_the_derived_type() {
         assert!(!equal(&r), "{c}");
     }
 }
+
+/// A system type named through the `sys` schema is that system type; a
+/// name in `sys` that is no system type, or a type in another schema, is
+/// not.
+#[test]
+fn a_system_type_may_be_named_in_the_sys_schema() {
+    let t = "CREATE TABLE dbo.C (Id [sys].[int] NOT NULL, Name sys.nvarchar(20) NULL, Loc [sys].[geography] NULL, CONSTRAINT PK_C PRIMARY KEY (Id));";
+    let p = "CREATE TABLE C (Id integer NOT NULL, Name varchar(20) NULL, Loc geography NULL, CONSTRAINT PK_C PRIMARY KEY (Id));";
+    equal(t, p);
+    // The type is still compared: another one on the other side is found.
+    let r = run(t, &replace(p, "Id integer", "Id smallint"));
+    assert_eq!(r.verdict(), Verdict::Different, "{:#?}", r.unknown_reasons);
+    let r = run(t, &replace(p, "varchar(20)", "varchar(10)"));
+    assert_eq!(r.verdict(), Verdict::Different, "{:#?}", r.unknown_reasons);
+    unknown(
+        &replace(t, "[sys].[geography]", "[sys].[Flag]"),
+        p,
+        "the type FLAG is not compared",
+    );
+    unknown(
+        &replace(t, "[sys].[geography]", "[other].[geography]"),
+        p,
+        "column Loc",
+    );
+}
+
+/// A partition scheme on the table or on a key places rows and rejects
+/// none: storage, passed over and said so. SQL Server creates the table only
+/// when every unique key holds the partitioning column, so a table without
+/// that is not compared.
+#[test]
+fn a_partition_scheme_is_storage_when_the_keys_hold_its_column() {
+    let t = "CREATE TABLE dbo.M (
+    K BIGINT NOT NULL,
+    D DATE NOT NULL,
+    Q INT NOT NULL,
+    CONSTRAINT PK_M PRIMARY KEY NONCLUSTERED (K ASC, D ASC) ON [PS_Date] ([D])
+) ON [PS_Date] ([D]);";
+    let p = "CREATE TABLE M (
+    K bigint NOT NULL,
+    D date NOT NULL,
+    Q integer NOT NULL,
+    CONSTRAINT PK_M PRIMARY KEY (K, D)
+);";
+    let r = equal(t, p);
+    assert!(
+        r.normalizations
+            .iter()
+            .any(|n| n.contains("storage clause passed over") && n.contains("PS_Date")),
+        "{:?}",
+        r.normalizations
+    );
+    // Everything else is still compared.
+    let r = run(t, &replace(p, "Q integer", "Q smallint"));
+    assert_eq!(r.verdict(), Verdict::Different, "{:#?}", r.unknown_reasons);
+    let r = run(t, &replace(p, "PRIMARY KEY (K, D)", "PRIMARY KEY (K)"));
+    assert_ne!(r.verdict(), Verdict::EqualUnderAssumptions);
+    assert_ne!(r.verdict(), Verdict::Equal);
+    // A key without the partitioning column: SQL Server rejects the table.
+    for (from, to) in [
+        ("(K ASC, D ASC) ON [PS_Date] ([D])", "(K ASC)"),
+        (
+            "(K ASC, D ASC) ON [PS_Date] ([D])",
+            "(K ASC) ON [PS_Date] ([D])",
+        ),
+        (
+            "Q INT NOT NULL,",
+            "Q INT NOT NULL, CONSTRAINT UQ_M UNIQUE (K, Q),",
+        ),
+    ] {
+        unknown(
+            &replace(t, from, to),
+            &replace(p, "PRIMARY KEY (K, D)", "PRIMARY KEY (K)"),
+            "a partition scheme on D",
+        );
+    }
+    // A partitioning column the table does not have, or more than a column.
+    unknown(
+        &replace(t, ") ON [PS_Date] ([D]);", ") ON [PS_Date] ([X]);"),
+        p,
+        "a partition scheme on X",
+    );
+    unknown(
+        &replace(t, ") ON [PS_Date] ([D]);", ") ON [PS_Date] ([D], [K]);"),
+        p,
+        "the partition scheme",
+    );
+    // PostgreSQL's own partitioning stays unread.
+    let r = run(t, &replace(p, ");", ") PARTITION BY RANGE (D);"));
+    assert_ne!(r.verdict(), Verdict::EqualUnderAssumptions);
+    assert!(!r.unknown_reasons.is_empty());
+}

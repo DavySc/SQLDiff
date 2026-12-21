@@ -679,3 +679,19 @@ fn pg_computed_money_refusals() {
         );
     }
 }
+
+/// `ON [PRIMARY] TEXTIMAGE_ON [PRIMARY]`: both filegroup clauses go, the
+/// second one too.
+#[test]
+fn pg_textimage_on_after_on_is_dropped() {
+    let src = "CREATE TABLE [dbo].[sd](\n    [n] [int] NOT NULL,\n    [d] [varbinary](max) NULL\n) ON [PRIMARY] TEXTIMAGE_ON [PRIMARY]\nGO\n";
+    let c = pg(src);
+    assert!(
+        c.units[0].status < Status::NotConverted,
+        "{:?}",
+        c.units[0].notes
+    );
+    assert!(!c.output.contains("TEXTIMAGE_ON"), "{}", c.output);
+    assert!(!c.output.contains("PRIMARY"), "{}", c.output);
+    assert!(c.output.contains("d bytea NULL\n);"), "{}", c.output);
+}

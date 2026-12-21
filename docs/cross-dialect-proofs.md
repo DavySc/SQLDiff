@@ -99,10 +99,15 @@ Each statement is read completely. A clause the model does not know leaves the
 table not compared: a computed or generated column, a column collation, a
 temporary, unlogged or partitioned table, `IF NOT EXISTS`, `PERIOD FOR
 SYSTEM_TIME` and system versioning, an inline `INDEX`, `NOT FOR REPLICATION`,
-`IGNORE_DUP_KEY = ON`, `MEMORY_OPTIMIZED`, a partition scheme, a quoted
-PostgreSQL name with capitals (other code names it unquoted), and every type
-not listed below. Clauses that only shape storage are passed over and listed
-as normalizations: filegroups (`ON [PRIMARY]`, `TEXTIMAGE_ON`), compression,
+`IGNORE_DUP_KEY = ON`, `MEMORY_OPTIMIZED`, a partition scheme whose column
+is not in every primary and unique key of the table (SQL Server rejects such
+a table), a quoted PostgreSQL name with capitals (other code names it
+unquoted), and every type not listed below. A system type may be named in
+the `sys` schema (`[sys].[geography]`). Clauses that only shape storage are
+passed over and listed as normalizations: filegroups (`ON [PRIMARY]`,
+`TEXTIMAGE_ON`), a partition scheme on the table or a key (`ON scheme
+(column)`: a partition function's ranges cover every value, so it places
+rows and rejects none), compression,
 `CLUSTERED`/`NONCLUSTERED`, key sort orders, index fill options,
 `ROWGUIDCOL`, PostgreSQL `WITH (fillfactor …)` and `TABLESPACE`.
 

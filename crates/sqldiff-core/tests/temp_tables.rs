@@ -150,3 +150,53 @@ fn t_sql_goes_on_after_a_failing_ddl_statement() {
         r.unknown_reasons
     );
 }
+
+/// An index on the routine's own temporary table may name quoted columns:
+/// the names are those of the one `CREATE TEMP TABLE` the routine runs, so
+/// a quoted name it does not have, or a table created twice, stays not
+/// compared.
+#[test]
+fn an_index_on_a_temp_table_with_quoted_columns() {
+    let t = T
+        .replace("id int NOT NULL", "[Row ID] int NOT NULL")
+        .replace("(id, n)", "([Row ID], n)")
+        .replace("#c (id)", "#c ([Row ID])");
+    let b = B
+        .replace("id integer NOT NULL", "\"Row ID\" integer NOT NULL")
+        .replace("(id, n)", "(\"Row ID\", n)")
+        .replace("c (id)", "c (\"Row ID\")");
+    assert!(t.contains("#c ([Row ID])") && b.contains("c (\"Row ID\")"));
+    let r = run(&t, &p(&b));
+    assert_eq!(
+        r.verdict(),
+        Verdict::EqualUnderAssumptions,
+        "{:#?}\n{:#?}",
+        r.findings,
+        r.unknown_reasons
+    );
+    assert!(r.unknown_reasons.is_empty(), "{:?}", r.unknown_reasons);
+    // The index is compared: one on another column is not shown equal.
+    let other = run(&t, &p(&b.replace("c (\"Row ID\")", "c (n)")));
+    assert_ne!(other.verdict(), Verdict::EqualUnderAssumptions);
+    assert_ne!(other.verdict(), Verdict::Equal);
+    // A quoted name the temporary table does not have (PostgreSQL would
+    // not find it: quoted names keep their case).
+    unknown(
+        &t,
+        &p(&b.replace("c (\"Row ID\")", "c (\"Row Id\")")),
+        "PostgreSQL resolves \"Row Id\" to no catalog object",
+    );
+    // Created twice: no one column list.
+    let twice = |s: &str, create: &str, drop: &str| {
+        s.replace(drop, &format!("{drop}\n    {create}\n    {drop}"))
+    };
+    unknown(
+        &twice(&t, "CREATE TABLE #c (n int NULL);", "DROP TABLE #c;"),
+        &p(&twice(
+            &b,
+            "CREATE TEMP TABLE c (n integer NULL);",
+            "DROP TABLE c;",
+        )),
+        "the quoted name \"Row ID\" is not in the catalog",
+    );
+}

@@ -1,23 +1,23 @@
 {
  "clean_units": {
   "aw-dw-db2i": 20,
-  "aw-dw-postgres": 133,
-  "aw-oltp-db2i": 80,
+  "aw-dw-postgres": 134,
+  "aw-oltp-db2i": 278,
   "aw-oltp-postgres": 853,
   "ola-db2i": 83,
   "ola-postgres": 1348,
   "sakila-db2i": 20,
   "sakila-postgres": 47,
-  "wwi-dw-db2i": 101,
-  "wwi-dw-postgres": 631,
-  "wwi-oltp-db2i": 704,
-  "wwi-oltp-postgres": 5163,
-  "wwi-samples-db2i": 28,
-  "wwi-samples-postgres": 75
+  "wwi-dw-db2i": 120,
+  "wwi-dw-postgres": 638,
+  "wwi-oltp-db2i": 800,
+  "wwi-oltp-postgres": 5178,
+  "wwi-samples-db2i": 30,
+  "wwi-samples-postgres": 82
  },
  "cross_dialect_different": {
   "db2i": 85,
   "postgres": 135
  },
- "note": "Measured on main c1a051f (2026-11-13). Against 80b4a85 (plan section 1) PG is +2 clean units (Ola); Db2 for i is -85, all in ola-db2i (168 -> 83): soundness fix from #487. The Db2 converter leaves GOTO as a '[not converted]' comment, so statements between a GOTO and its label were wrongly paired and counted clean; #487 refuses to pair them (all 85 now 'not proven: statement is not paired')."
+ "note": "Measured on the W1 branch over main 726c85b9 (2026-12-21). PostgreSQL 8,261 -> 8,280 clean units: indexes on a routine's own temporary table with quoted column names (wwi-oltp +7), [sys].[geography] columns (wwi-oltp +4, wwi-dw +1 net), partition schemes on tables read as storage (wwi-dw +5), TEXTIMAGE_ON dropped after ON (aw-dw +1). The other rises against the 2026-11-13 baseline (Db2 for i aw-oltp 80 -> 278 and others) were already on main: the baseline had not been raised since c1a051f."
 }

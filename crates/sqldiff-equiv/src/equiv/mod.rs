@@ -3529,21 +3529,54 @@ fn ddl_stmts(
             if d != sqldiff_syntax::Dialect::Postgres {
                 return Ok(());
             }
-            let file_table = match dd {
-                ddl::Ddl::Index(ix) => {
-                    let want = ddl::stored_key(&ix.table, d).ok();
-                    u.tables.iter().find(|(n, _)| {
-                        table::parse(&ast::tokens(n), d)
-                            .ok()
-                            .and_then(|t| ddl::stored_key(&t.name, d).ok())
-                            == want
+            let ddl::Ddl::Index(ix) = dd else {
+                return ddl::case_check(dd, s);
+            };
+            let want = ddl::stored_key(&ix.table, d).ok();
+            let file_table = u.tables.iter().find(|(n, _)| {
+                table::parse(&ast::tokens(n), d)
+                    .ok()
+                    .and_then(|t| ddl::stored_key(&t.name, d).ok())
+                    == want
+            });
+            let on_temp = || {
+                // A routine's index on a temporary table it created
+                // (`lower::temp_index`: an unquoted one-part name, which PostgreSQL
+                // finds in `pg_temp` first): the names the index may use are
+                // those of its one `CREATE TEMP TABLE name (…)`, read as a plain
+                // table's. A name the unit creates twice has no one column list,
+                // so nothing is added and a quoted name stays not compared.
+                let temp = |p: &(Option<String>, String)| {
+                    matches!(p.0.as_deref(), None | Some("pg_temp")).then(|| p.1.clone())
+                };
+                // The index reader above names such an index's table `#name`.
+                let want = match &want {
+                    Some((None, t)) => t.strip_prefix('#').map(str::to_string),
+                    _ => None,
+                };
+                let mut made = u.table_vars.iter().filter_map(|(n, _)| {
+                    let mut ts = ast::tokens(n);
+                    if !matches!(ts.get(1).map(|t| t.up.as_str()), Some("TEMP" | "TEMPORARY")) {
+                        return None;
+                    }
+                    ts.remove(1);
+                    let t = table::parse(&ts, d).ok()?;
+                    let name = temp(&ddl::stored_key(&t.name, d).ok()?);
+                    (want.is_some() && name == want).then(|| {
+                        ts.iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     })
+                });
+                match (made.next(), made.next()) {
+                    (Some(text), None) => ddl::case_check(dd, &s.with_ddl(&text, d)),
+                    _ => ddl::case_check(dd, s),
                 }
-                _ => None,
             };
             match file_table {
                 Some((n, _)) => ddl::case_check(dd, &s.with_ddl(&n.text().to_string(), d)),
-                None => ddl::case_check(dd, s),
+                None => on_temp(),
             }
         };
         if let Err(e) = case_check(a, ua, sa, dx).and_then(|_| case_check(b, ub, sb, dy)) {
