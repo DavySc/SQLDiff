@@ -705,6 +705,28 @@ fn explain_conv(
             _ => None,
         };
     }
+    // A double to a single: a value too small for a single. Only for a
+    // column or parameter, which can hold it; an expression or a local
+    // variable may never be that small.
+    let param = tsql.v.is("sym")
+        && tsql
+            .v
+            .kid(0)
+            .and_then(Term::atom)
+            .is_some_and(|s| s.starts_with('p'));
+    if dst.fam == "Float"
+        && dst.len == Some(24)
+        && src_t.fam == "Float"
+        && src_p.fam == "Float"
+        && src_t.len == Some(53)
+        && src_p.len == Some(53)
+        && (tsql.v.is("col") || param)
+    {
+        return diff(
+            "equiv.cast-rounding",
+            format!("For {what} = 1e-50, {sx} converts it to a single (real) as 0 and {sy} fails (value out of range: underflow)."),
+        );
+    }
     // Fewer fractional digits.
     let same_src = src_t.fam == src_p.fam && src_t.scale.is_none() && src_p.scale.is_none();
     if same_src && src_t.fam == dst.fam && dst.scale.is_none() {
