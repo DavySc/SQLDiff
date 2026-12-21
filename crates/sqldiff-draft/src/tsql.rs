@@ -2108,8 +2108,9 @@ impl<'a> Cx<'a> {
                 && builds(&ts[w[0]].s[1..].to_ascii_lowercase())
                 && ts[w[1]].k == OP
                 && matches!(ts[w[1]].s.as_str(), "=" | "+=")
-                && s.first()
-                    .is_some_and(|&f| ts[f].is("SET") || ts[f].is("SELECT") || ts[f].is("DECLARE"))
+                && s.first().is_some_and(|&f| {
+                    ts[f].is("SET") || ts[f].is("SELECT") || ts[f].is("DECLARE") || ts[f].is("WITH")
+                })
         }) || s.first().is_some_and(|&f| ts[f].is("DECLARE"))
             && s.windows(2).any(|w| {
                 ts[w[0]].k == VARIABLE
@@ -2830,8 +2831,22 @@ impl<'a> Cx<'a> {
     /// of one row from left to right, so a query whose later item reads an
     /// earlier item's variable is refused for PostgreSQL wherever it would
     /// become `SELECT … INTO` (same directory).
+    ///
+    /// After a WITH list (PostgreSQL) the same rules apply to the final
+    /// SELECT, with the list in front of the loop's query or of `SELECT …
+    /// INTO`; a CTE's use of an assigned variable counts. Refused: no FROM,
+    /// and every query that would need ASM-SELECT-ASSIGN-CARDINALITY.
     fn select(&mut self, ts: &[T]) -> R<(String, bool)> {
         let ts = Self::body_toks(ts);
+        // `WITH … SELECT @a = …` (PostgreSQL): the final SELECT goes through
+        // the assignment rules below, and `whole` keeps the statement.
+        let whole = (!self.db2() && with_assign(&ts).is_some()).then(|| ts.clone());
+        let ts = match &whole {
+            Some(w) => w[with_assign(w).unwrap_or(0)..].to_vec(),
+            None => ts,
+        };
+        // The tokens of the CTE list in front of it.
+        let ctes = whole.as_ref().map(|w| &w[..w.len() - ts.len()]);
         let ds = crate::tok::depths(&ts);
         let s = sig(&ts);
         if ts[s[0]].is("WITH") {
@@ -2982,6 +2997,11 @@ impl<'a> Cx<'a> {
                     "SELECT @v = … with WHERE (or another clause) and no FROM: a false condition keeps the variables in T-SQL; rewrite as IF … SET",
                 );
             }
+            if from.is_none() && ctes.is_some() {
+                return no(
+                    "WITH before a SELECT that assigns variables without FROM: not converted",
+                );
+            }
             if from.is_none() && limit.is_none() {
                 self.step_ts("tsql.select.assign", &ts);
                 let db2 = self.db2();
@@ -3012,8 +3032,10 @@ impl<'a> Cx<'a> {
             // variable (in an expression, WHERE, ORDER BY, TOP, ...) may see the
             // values of earlier rows in T-SQL, while the loop's query reads it once.
             // `@v op= e` is such a use.
+            // A CTE is read as part of the query, so its uses count too.
+            let stmt = whole.as_deref().unwrap_or(&ts);
             let accumulates = compound
-                || ts
+                || stmt
                     .iter()
                     .filter(|x| x.k == VARIABLE && assigned.contains(&x.s.to_ascii_lowercase()))
                     .count()
@@ -3032,7 +3054,7 @@ impl<'a> Cx<'a> {
             // The loop's own names must not meet a name of the statement: a
             // column `sqldiff_r` would be ambiguous with the record, and a column
             // `sqldiff_c1` in ORDER BY would read the loop's alias.
-            let captured = ts.iter().any(|x| {
+            let captured = stmt.iter().any(|x| {
                 x.s.trim_start_matches(['@', '[', '"'])
                     .to_ascii_lowercase()
                     .starts_with("sqldiff_")
@@ -3060,14 +3082,15 @@ impl<'a> Cx<'a> {
                 // the target of a loop over rows to NULL when the query returns no
                 // row. The loop needs a declared record, so the statement is a block
                 // of its own: the declaration stays inside it and nothing is hoisted.
-                self.step_ts("tsql.select.assign-loop", &ts);
+                let prefix = self.cte_prefix(whole.as_deref(), ctes)?;
+                self.step_ts("tsql.select.assign-loop", stmt);
                 let cols: Vec<String> = exprs
                     .iter()
                     .enumerate()
                     .map(|(k, e)| format!("{e} AS sqldiff_c{}", k + 1))
                     .collect();
                 let mut q = format!(
-                    "DECLARE\n  sqldiff_r record;\nBEGIN\n  FOR sqldiff_r IN SELECT {} {}",
+                    "DECLARE\n  sqldiff_r record;\nBEGIN\n  FOR sqldiff_r IN {prefix}SELECT {} {}",
                     cols.join(", "),
                     self.expr(&rest).trim()
                 );
@@ -3081,6 +3104,9 @@ impl<'a> Cx<'a> {
                 q.push_str("\n  END LOOP;\nEND;");
                 return Ok((q, true));
             }
+            if !one_row && ctes.is_some() {
+                return no("WITH before a SELECT that assigns variables, reads one of them (or uses a name starting with sqldiff_) and can return no row or several: not converted");
+            }
             if !one_row {
                 let text = self.pick(
                     "The query returns at most one row. With several rows T-SQL keeps the last row's values and PostgreSQL the first; with none T-SQL keeps the old values and PostgreSQL sets NULL. A statement that reads a variable it assigns (in an expression, WHERE, ORDER BY or TOP) accumulates or filters row by row in T-SQL; here it is read once.",
@@ -3088,9 +3114,10 @@ impl<'a> Cx<'a> {
                 ).to_string();
                 self.note(Status::Assumptions, "ASM-SELECT-ASSIGN-CARDINALITY", &text);
             }
-            self.step_ts("tsql.select.assign-into", &ts);
+            let prefix = self.cte_prefix(whole.as_deref(), ctes)?;
+            self.step_ts("tsql.select.assign-into", stmt);
             let mut q = format!(
-                "SELECT {} INTO {} {}",
+                "{prefix}SELECT {} INTO {} {}",
                 exprs.join(", "),
                 targets.join(", "),
                 self.expr(&rest).trim()
@@ -3099,6 +3126,10 @@ impl<'a> Cx<'a> {
                 q.push_str(&self.limit(&l, " "));
             }
             return Ok((q.trim_end().to_string(), true));
+        }
+        if whole.is_some() {
+            // `with_assign` saw an operator that no item assigns with.
+            return no("WITH before a SELECT that neither assigns variables nor returns a result set as understood here");
         }
         let mut kept: Vec<T> = ts
             .iter()
@@ -3152,6 +3183,15 @@ impl<'a> Cx<'a> {
         value.extend_from_slice(rhs);
         value.push(T::made(R_PAREN, ")", end, rule));
         Ok(value)
+    }
+
+    /// The converted CTE list of a statement in front of its final SELECT,
+    /// with a space after it; empty without one.
+    fn cte_prefix(&mut self, whole: Option<&[T]>, ctes: Option<&[T]>) -> R<String> {
+        match (whole, ctes) {
+            (Some(w), Some(c)) => Ok(format!("{} ", self.with_list(w, c.len())?.trim_end())),
+            _ => Ok(String::new()),
+        }
     }
 
     /// The row limit clause that replaces TOP.
@@ -11077,6 +11117,14 @@ fn type_tokens(dt: &sqldiff_equiv::catalog::DataType, at: usize, rule: &'static 
     ty
 }
 
+/// Where the final SELECT of `WITH … SELECT @v = …` starts: it assigns
+/// variables and creates no table.
+fn with_assign(ts: &[T]) -> Option<usize> {
+    let (_, v) = cte_list(ts)?;
+    let tail = &ts[v..];
+    (ts[v].is("SELECT") && !select_rows(tail) && find_word(tail, 0, "INTO").is_none()).then_some(v)
+}
+
 /// The operator `op` of a T-SQL compound assignment `op=`.
 fn compound_assign_op(s: &str) -> Option<&'static str> {
     Some(match s {
@@ -11184,6 +11232,7 @@ fn autocommit_points(body: &SyntaxNode) -> Option<Vec<usize>> {
         match first_word(n).as_str() {
             "DECLARE" | "SET" | "PRINT" | "THROW" => true,
             "SELECT" => !tokens(n).iter().any(|t| t.is("INTO")),
+            "WITH" => with_assign(&tokens(n)).is_some(),
             _ => false,
         }
     }
@@ -11399,6 +11448,11 @@ fn continuation_points(body: &SyntaxNode) -> Option<Vec<(usize, bool)>> {
             // A bare RETURN as the last statement ends the body anyway.
             "RETURN" if toks.len() == 1 && std::ptr::eq(c, units.last()?) => {}
             "RETURN" | "BREAK" | "CONTINUE" => return None,
+            // A WITH list in front of an assigning SELECT reads only.
+            "WITH" if with_assign(&toks).is_some() => {
+                points.push((at, false));
+                wraps += 1;
+            }
             "SET" | "SELECT" => {
                 points.push((at, false));
                 wraps += 1;
@@ -11459,6 +11513,7 @@ fn txn_wrapper(body: &SyntaxNode) -> Option<(usize, usize)> {
             && match first_word(n).as_str() {
                 "DECLARE" | "SET" | "PRINT" => true,
                 "SELECT" => !tokens(n).iter().any(|t| t.is("INTO")),
+                "WITH" => with_assign(&tokens(n)).is_some(),
                 _ => false,
             }
     };

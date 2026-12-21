@@ -1710,3 +1710,59 @@ fn a_compound_select_assign_concatenates_after_the_old_text() {
         }
     }
 }
+
+/// `WITH … SELECT @r = …` against PostgreSQL's `WITH … SELECT … INTO r` and
+/// the loop the conversion writes.
+#[test]
+fn a_cte_in_front_of_an_assigning_select_is_compared() {
+    let ts = "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = COUNT(*) FROM c";
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer) SELECT count(*) INTO r FROM c",
+    );
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer WHERE customer_id > 0) SELECT count(*) INTO r FROM c",
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+
+    let ts = "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = customer_id FROM c";
+    let loop_of = |q: &str| {
+        format!(
+            "DECLARE sqldiff_r record; BEGIN FOR sqldiff_r IN {q} LOOP r := sqldiff_r.sqldiff_c1; END LOOP; END"
+        )
+    };
+    let r = select_assign(
+        ts,
+        &loop_of(
+            "WITH c AS (SELECT customer_id FROM customer) SELECT customer_id AS sqldiff_c1 FROM c",
+        ),
+    );
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    let r = select_assign(
+        ts,
+        &loop_of("WITH c AS (SELECT customer_id FROM customer WHERE customer_id > 0) SELECT customer_id AS sqldiff_c1 FROM c"),
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer) SELECT customer_id INTO r FROM c",
+    );
+    assert!(rules(&r).contains(&"equiv.no-rows"), "{:?}", r.findings);
+
+    let ts = "WITH c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT @r = MAX(n) FROM c";
+    let rec = |stop: u32| {
+        format!("WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < {stop}) SELECT max(n) INTO r FROM c")
+    };
+    let r = select_assign(ts, &rec(5));
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    assert!(not_equal(&select_assign(ts, &rec(6))));
+
+    // Read twice: T-SQL computes the CTE for each read, so not proven.
+    let r = select_assign(
+        "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = COUNT(*) FROM c a JOIN c b ON a.customer_id = b.customer_id",
+        "WITH c AS (SELECT customer_id FROM customer) SELECT count(*) INTO r FROM c a JOIN c b ON a.customer_id = b.customer_id",
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+}

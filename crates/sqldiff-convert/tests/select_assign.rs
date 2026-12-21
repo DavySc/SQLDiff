@@ -400,3 +400,135 @@ fn a_comment_after_the_compound_operator_stays() {
     let (out, _) = converted("SELECT @i += /* why */ a FROM t;", Dialect::Postgres);
     assert!(out.contains("/* why */"), "{out}");
 }
+
+// `WITH … SELECT @v = …` assigns as the SELECT alone does
+// (eval/builtins/2026-12-21-select-compound-assign/mssql-cte.sql, pg-cte.sql).
+
+fn with_body(body: &str, to: Dialect) -> (String, Conversion) {
+    let src = format!(
+        "CREATE PROCEDURE p @k int AS\nBEGIN\n  SET XACT_ABORT ON;\n  DECLARE @n int = 0;\n  {body}\n  INSERT INTO log (n) VALUES (@n);\nEND\n"
+    );
+    let c = convert(&src, to);
+    (c.output.clone(), c)
+}
+
+#[test]
+fn a_cte_in_front_of_an_assigning_select_takes_the_same_forms() {
+    for (stmt, want) in [
+        (
+            "WITH c AS (SELECT id FROM d WHERE id > @k) SELECT @n = COUNT(*) FROM c;",
+            "WITH c AS (SELECT id FROM d WHERE id > p_k) SELECT COUNT(*) INTO v_n FROM c;",
+        ),
+        (
+            "WITH c AS (SELECT id FROM d) SELECT @n += COUNT(*) FROM c;",
+            "WITH c AS (SELECT id FROM d) SELECT v_n + (COUNT(*)) INTO v_n FROM c;",
+        ),
+        (
+            "WITH c AS (SELECT id FROM d) SELECT @n = id FROM c;",
+            "FOR sqldiff_r IN WITH c AS (SELECT id FROM d) SELECT id AS sqldiff_c1 FROM c LOOP",
+        ),
+        (
+            "WITH r AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM r WHERE i < @k) SELECT @n = i FROM r;",
+            "FOR sqldiff_r IN WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM r WHERE i < p_k) SELECT i AS sqldiff_c1 FROM r LOOP",
+        ),
+        // Read twice: converted; the engine does not prove it.
+        (
+            "WITH c AS (SELECT id FROM d) SELECT @n = COUNT(*) FROM c a JOIN c b ON a.id = b.id;",
+            "WITH c AS (SELECT id FROM d) SELECT COUNT(*) INTO v_n FROM c a JOIN c b ON a.id = b.id;",
+        ),
+    ] {
+        let (out, c) = with_body(stmt, Dialect::Postgres);
+        assert!(out.contains(want), "{stmt}: {out}");
+        let src = format!(
+            "CREATE PROCEDURE p @k int AS\nBEGIN\n  SET XACT_ABORT ON;\n  DECLARE @n int = 0;\n  {stmt}\n"
+        );
+        let u = c
+            .units
+            .iter()
+            .find(|u| u.src.start <= src.find("WITH").unwrap() && src.find("WITH").unwrap() < u.src.end)
+            .unwrap();
+        assert!(!has_rule(u, CARDINALITY), "{stmt}");
+        let proven = u.status <= Status::Assumptions;
+        assert_eq!(proven, !stmt.contains("c b ON"), "{stmt}: {:?}", u.notes);
+    }
+}
+
+#[test]
+fn a_cte_select_that_would_need_the_cardinality_assumption_is_refused() {
+    for stmt in [
+        "WITH c AS (SELECT id FROM d) SELECT @n += id FROM c;",
+        "WITH c AS (SELECT id FROM d WHERE id > @n) SELECT @n = id FROM c;",
+        "WITH c AS (SELECT id FROM d) SELECT @n = id FROM c ORDER BY ABS(id - @n);",
+        "WITH c AS (SELECT id AS sqldiff_r FROM d) SELECT @n = sqldiff_r FROM c;",
+        "WITH c AS (SELECT id FROM d) SELECT @n = 1;",
+        "WITH c AS (SELECT id FROM d) SELECT TOP 1 @n = (SELECT MAX(id) FROM c);",
+        "WITH c AS (SELECT id FROM d) SELECT @n <= 1;",
+    ] {
+        let (out, c) = with_body(stmt, Dialect::Postgres);
+        assert!(
+            out.contains("[not converted] WITH before a SELECT"),
+            "{stmt}: {out}"
+        );
+        assert!(c.units.iter().all(|u| !has_rule(u, CARDINALITY)), "{stmt}");
+    }
+}
+
+#[test]
+fn a_cte_result_set_and_db2_are_as_before() {
+    let (out, _) = with_body(
+        "WITH c AS (SELECT id FROM d) SELECT id FROM c;",
+        Dialect::Postgres,
+    );
+    assert!(out.contains("OPEN result_set_1 FOR WITH c AS"), "{out}");
+    // Db2 for i output is unchanged: it still reads a result set.
+    let (out, _) = with_body(
+        "WITH c AS (SELECT id FROM d) SELECT @n = COUNT(*) FROM c;",
+        Dialect::Db2i,
+    );
+    assert!(out.contains("CURSOR WITH RETURN"), "{out}");
+    assert!(!out.contains("INTO v_n"), "{out}");
+}
+
+#[test]
+fn a_cte_assignment_that_builds_dynamic_sql_is_flagged() {
+    let src = "CREATE PROCEDURE p @t sysname AS\nBEGIN\n  DECLARE @sql nvarchar(max);\n  WITH c AS (SELECT name FROM d) SELECT @sql = N'SELECT TOP 1 * FROM ' + MAX(name) FROM c;\n  EXEC (@sql);\nEND\n";
+    let c = convert(src, Dialect::Postgres);
+    assert!(
+        c.units.iter().any(|u| has_rule(u, "dynamic-sql.text")),
+        "{}",
+        c.output
+    );
+}
+
+#[test]
+fn a_cte_assigning_select_places_commits_as_a_plain_one() {
+    // It writes nothing: COMMITs, the dropped wrapping transaction and the
+    // exception blocks fall where they do for `SELECT @n = COUNT(*) FROM d`.
+    let cte = "WITH c AS (SELECT id FROM d) SELECT @n = COUNT(*) FROM c;";
+    let plain = "SELECT @n = COUNT(*) FROM d;";
+    let write = "INSERT INTO log (n) VALUES (@n);";
+    for body in [
+        format!("SET XACT_ABORT ON;\n  {write}\n  {write}\n  {{read}}\n  {write}"),
+        format!("SET XACT_ABORT ON;\n  {{read}}\n  BEGIN TRAN;\n  {write}\n  COMMIT;"),
+        "{read}\n  {read}".to_string(),
+        format!("{{read}}\n  {write}\n  {write}"),
+    ] {
+        let convert_with = |read: &str| {
+            let src = format!(
+                "CREATE PROCEDURE p AS\nBEGIN\n  DECLARE @n int = 0;\n  {}\nEND\n",
+                body.replace("{read}", read)
+            );
+            convert(&src, Dialect::Postgres)
+                .output
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("-- [sqldiff"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let want = convert_with(plain).replace(
+            "SELECT COUNT(*) INTO v_n FROM d;",
+            "WITH c AS (SELECT id FROM d) SELECT COUNT(*) INTO v_n FROM c;",
+        );
+        assert_eq!(convert_with(cte), want, "{body}");
+    }
+}
