@@ -1,0 +1,7 @@
+CREATE TABLE
+NOTICE:  rows 0: <null> 99
+DO
+INSERT 0 3
+NOTICE:  rows 3: A WITH x, y 96
+DO
+xor|5|power|216

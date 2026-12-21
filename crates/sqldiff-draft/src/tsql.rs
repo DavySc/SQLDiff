@@ -2292,9 +2292,12 @@ impl<'a> Cx<'a> {
                 .iter()
                 .position(|&i| pts[i].is("FROM"))
                 .is_some_and(|f| {
-                    top[..f]
-                        .windows(2)
-                        .any(|w| pts[w[0]].k == VARIABLE && pts[w[1]].k == OP && pts[w[1]].s == "=")
+                    top[..f].windows(2).any(|w| {
+                        pts[w[0]].k == VARIABLE
+                            && pts[w[1]].k == OP
+                            && (pts[w[1]].s == "="
+                                || !self.db2() && compound_assign_op(&pts[w[1]].s).is_some())
+                    })
                 }),
             _ => false,
         };
@@ -2806,7 +2809,27 @@ impl<'a> Cx<'a> {
         v
     }
 
+    /// The operator token of a select-list item that assigns a variable:
+    /// `@v = e`, or for PostgreSQL `@v op= e` ([`compound_assign_op`]). The
+    /// index is into `item`. Db2 for i output reads only `=` as before.
+    fn assign_item(&self, item: &[T]) -> Option<usize> {
+        let s = sig(item);
+        let (&v, &op) = (s.first()?, s.get(1)?);
+        (item[v].k == VARIABLE
+            && item[op].k == OP
+            && (item[op].s == "=" || !self.db2() && compound_assign_op(&item[op].s).is_some()))
+        .then_some(op)
+    }
+
     /// A query, and whether it assigns variables (`SELECT @a = …`).
+    ///
+    /// For PostgreSQL an item `@v op= e` (`+= -= *= /= %= &= |= ^=`) is
+    /// converted as `@v = @v op (e)`, which it is by definition
+    /// (eval/builtins/2026-12-21-select-compound-assign/); `^=` is refused,
+    /// as PostgreSQL's `^` is a power. T-SQL assigns the items
+    /// of one row from left to right, so a query whose later item reads an
+    /// earlier item's variable is refused for PostgreSQL wherever it would
+    /// become `SELECT … INTO` (same directory).
     fn select(&mut self, ts: &[T]) -> R<(String, bool)> {
         let ts = Self::body_toks(ts);
         let ds = crate::tok::depths(&ts);
@@ -2892,10 +2915,7 @@ impl<'a> Cx<'a> {
         let items = split_commas(&ts[list_start..list_end]);
         let assigns: Vec<bool> = items
             .iter()
-            .map(|it| {
-                let t: Vec<&T> = it.iter().filter(|t| t.sig()).collect();
-                t.len() > 1 && t[0].k == VARIABLE && t[1].k == OP && t[1].s == "="
-            })
+            .map(|it| self.assign_item(it).is_some())
             .collect();
         if assigns.iter().any(|&a| a) {
             if !assigns.iter().all(|&a| a) {
@@ -2903,9 +2923,28 @@ impl<'a> Cx<'a> {
             }
             let mut targets = Vec::new();
             let mut exprs = Vec::new();
+            // The rule of the statement, which made-up tokens are traced to.
+            let rule = if from.is_none() && limit.is_none() {
+                "tsql.select.assign"
+            } else {
+                "tsql.select.assign-into"
+            };
+            let mut values = Vec::new();
+            let mut compound = false;
             for it in &items {
                 let t = trimmed(it);
-                let eq = t.iter().position(|x| x.k == OP && x.s == "=").unwrap();
+                let Some(eq) = self.assign_item(t) else {
+                    return no("SELECT mixes variable assignment and result columns");
+                };
+                if t[eq].s == "=" {
+                    values.push(t[eq + 1..].to_vec());
+                } else {
+                    compound = true;
+                    values.push(self.compound_value(t, eq, rule)?);
+                }
+            }
+            for (it, value) in items.iter().zip(&values) {
+                let t = trimmed(it);
                 targets.push(self.var_ref(&t[0]));
                 let bit = self
                     .vars
@@ -2916,11 +2955,11 @@ impl<'a> Cx<'a> {
                     .get(&t[0].s.trim_start_matches('@').to_ascii_lowercase())
                     .map_or(Dt::Other, |v| v.dt);
                 let e = if bit {
-                    self.bit_store_text(&t[eq + 1..])
+                    self.bit_store_text(value)
                 } else {
-                    self.expr(&t[eq + 1..]).trim().to_string()
+                    self.expr(value).trim().to_string()
                 };
-                exprs.push(self.store_int(tdt, &t[eq + 1..], e));
+                exprs.push(self.store_int(tdt, value, e));
             }
             // Without FROM the list runs to the end of the statement, so a
             // clause there would end up inside the last expression.
@@ -2972,11 +3011,24 @@ impl<'a> Cx<'a> {
             // Each item names its target once; any other use of an assigned
             // variable (in an expression, WHERE, ORDER BY, TOP, ...) may see the
             // values of earlier rows in T-SQL, while the loop's query reads it once.
-            let accumulates = ts
-                .iter()
-                .filter(|x| x.k == VARIABLE && assigned.contains(&x.s.to_ascii_lowercase()))
-                .count()
-                > items.len();
+            // `@v op= e` is such a use.
+            let accumulates = compound
+                || ts
+                    .iter()
+                    .filter(|x| x.k == VARIABLE && assigned.contains(&x.s.to_ascii_lowercase()))
+                    .count()
+                    > items.len();
+            // T-SQL assigns the items of a row from left to right, so a later
+            // item reads an earlier one's new value; `SELECT … INTO` computes
+            // every expression first.
+            let reads_earlier = values.iter().enumerate().any(|(k, value)| {
+                value
+                    .iter()
+                    .any(|x| x.k == VARIABLE && assigned[..k].contains(&x.s.to_ascii_lowercase()))
+            });
+            if reads_earlier && !self.db2() {
+                return no("SELECT reads a variable an earlier item of the list assigns: T-SQL assigns from left to right and reads the new value, SELECT … INTO reads the old one; assign them in separate statements");
+            }
             // The loop's own names must not meet a name of the statement: a
             // column `sqldiff_r` would be ambiguous with the record, and a column
             // `sqldiff_c1` in ORDER BY would read the loop's alias.
@@ -3062,6 +3114,44 @@ impl<'a> Cx<'a> {
             q.push_str(&self.limit(&l, "\n"));
         }
         Ok((q, false))
+    }
+
+    /// The value of the select-list item `@v op= e` (`op` at `item[eq]`):
+    /// the tokens of `@v op (e)`, so that it converts exactly as written
+    /// out. Made-up tokens are traced to `rule`; the operator stands where
+    /// `op=` stood.
+    fn compound_value(&mut self, item: &[T], eq: usize, rule: &'static str) -> R<Vec<T>> {
+        let var = &item[0];
+        let Some(op) = compound_assign_op(&item[eq].s) else {
+            return no("compound assignment operator");
+        };
+        let rest = &item[eq + 1..];
+        let rhs = trimmed(rest);
+        if rhs.is_empty() {
+            return no("incomplete statement");
+        }
+        if op == "^" {
+            return no(
+                "SELECT @v ^= e: T-SQL's ^ is exclusive or, PostgreSQL's is a power (use #)",
+            );
+        }
+        let (start, end) = (item[eq].pos.0, rhs[rhs.len() - 1].pos.1);
+        let space = || T::made(WHITESPACE, " ", start, rule);
+        let mut value = vec![var.clone(), space()];
+        let mut operator = T::made(OP, op, start, rule);
+        operator.pos = item[eq].pos;
+        value.push(operator);
+        // A comment between the operator and the value stays.
+        let lead = &rest[..rest.iter().position(T::sig).unwrap_or(0)];
+        if lead.iter().all(|t| t.k == WHITESPACE) {
+            value.push(space());
+        } else {
+            value.extend_from_slice(lead);
+        }
+        value.push(T::made(L_PAREN, "(", rhs[0].pos.0, rule));
+        value.extend_from_slice(rhs);
+        value.push(T::made(R_PAREN, ")", end, rule));
+        Ok(value)
     }
 
     /// The row limit clause that replaces TOP.
@@ -10985,6 +11075,21 @@ fn type_tokens(dt: &sqldiff_equiv::catalog::DataType, at: usize, rule: &'static 
         ty.push(made(R_PAREN, ")"));
     }
     ty
+}
+
+/// The operator `op` of a T-SQL compound assignment `op=`.
+fn compound_assign_op(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "+=" => "+",
+        "-=" => "-",
+        "*=" => "*",
+        "/=" => "/",
+        "%=" => "%",
+        "&=" => "&",
+        "|=" => "|",
+        "^=" => "^",
+        _ => return None,
+    })
 }
 
 /// Whether a SELECT returns its rows: it assigns no variable (`SELECT @v =

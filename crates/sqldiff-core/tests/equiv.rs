@@ -1626,3 +1626,87 @@ fn statement_clock_column_default_is_not_proven() {
         assert_eq!(r.verdict(), Verdict::Different, "{d}: {:?}", r.findings);
     }
 }
+
+/// [`select_assign`] for a varchar variable that starts as 'A'.
+fn select_assign_text(ts_query: &str, pg_query: &str) -> Report {
+    let ts = format!(
+        "CREATE FUNCTION dbo.f () RETURNS varchar(200) AS
+         BEGIN
+           DECLARE @r varchar(200) = 'A';
+           {ts_query};
+           RETURN @r;
+         END"
+    );
+    let pg = format!(
+        "CREATE FUNCTION f() RETURNS varchar(200) LANGUAGE plpgsql AS $$
+         DECLARE r varchar(200) := 'A';
+         BEGIN
+           {pg_query};
+           RETURN r;
+         END; $$;"
+    );
+    run(&ts, T, &pg, P, true)
+}
+
+fn equal(r: &Report) -> bool {
+    matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions)
+}
+
+/// `SELECT @v op= agg` is `SELECT @v = @v op (agg)`
+/// (eval/builtins/2026-12-21-select-compound-assign/).
+#[test]
+fn a_compound_select_assign_keeps_the_old_value() {
+    for (ts, same, others) in [
+        (
+            "SELECT @r += COUNT(*) FROM dbo.customer",
+            "SELECT r + count(*) INTO r FROM customer",
+            &["SELECT count(*) INTO r FROM customer"][..],
+        ),
+        (
+            "SELECT @r -= COUNT(*) FROM dbo.customer",
+            "SELECT r - count(*) INTO r FROM customer",
+            &[
+                "SELECT count(*) - r INTO r FROM customer",
+                "SELECT count(*) INTO r FROM customer",
+            ][..],
+        ),
+        (
+            "SELECT @r *= COUNT(*) + 2 FROM dbo.customer",
+            "SELECT r * (count(*) + 2) INTO r FROM customer",
+            &["SELECT r * count(*) + 2 INTO r FROM customer"][..],
+        ),
+    ] {
+        let r = select_assign(ts, same);
+        assert!(equal(&r), "{ts}: {:?} {:?}", r.verdict(), r.findings);
+        for pg in others {
+            let r = select_assign(ts, pg);
+            assert!(not_equal(&r), "{ts} / {pg}: {:?}", r.verdict());
+        }
+    }
+}
+
+#[test]
+fn a_compound_select_assign_concatenates_after_the_old_text() {
+    for (ts, same, others) in [
+        (
+            "SELECT @r += 'b'",
+            "r := r || 'b'",
+            ["r := 'b' || r", "r := 'b'"],
+        ),
+        (
+            "SELECT @r += ' WITH ' + STRING_AGG(last_name, ', ') WITHIN GROUP (ORDER BY customer_id) FROM dbo.customer",
+            "SELECT r || (' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id)) INTO r FROM customer",
+            [
+                "SELECT (' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id)) || r INTO r FROM customer",
+                "SELECT ' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id) INTO r FROM customer",
+            ],
+        ),
+    ] {
+        let r = select_assign_text(ts, same);
+        assert!(equal(&r), "{ts}: {:?} {:?}", r.verdict(), r.findings);
+        for pg in others {
+            let r = select_assign_text(ts, pg);
+            assert!(not_equal(&r), "{ts} / {pg}: {:?}", r.verdict());
+        }
+    }
+}
