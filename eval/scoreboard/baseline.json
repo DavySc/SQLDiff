@@ -9,9 +9,9 @@
   "sakila-db2i": 20,
   "sakila-postgres": 47,
   "wwi-dw-db2i": 101,
-  "wwi-dw-postgres": 631,
+  "wwi-dw-postgres": 632,
   "wwi-oltp-db2i": 704,
-  "wwi-oltp-postgres": 5163,
+  "wwi-oltp-postgres": 5175,
   "wwi-samples-db2i": 28,
   "wwi-samples-postgres": 75
  },
@@ -19,5 +19,5 @@
   "db2i": 85,
   "postgres": 135
  },
- "note": "Measured on main c1a051f (2026-11-13). Against 80b4a85 (plan section 1) PG is +2 clean units (Ola); Db2 for i is -85, all in ola-db2i (168 -> 83): soundness fix from #487. The Db2 converter leaves GOTO as a '[not converted]' comment, so statements between a GOTO and its label were wrongly paired and counted clean; #487 refuses to pair them (all 85 now 'not proven: statement is not paired')."
+ "note": "Measured on main c1a051f (2026-11-13). Against 80b4a85 (plan section 1) PG is +2 clean units (Ola); Db2 for i is -85, all in ola-db2i (168 -> 83): soundness fix from #487. The Db2 converter leaves GOTO as a '[not converted]' comment, so statements between a GOTO and its label were wrongly paired and counted clean; #487 refuses to pair them (all 85 now 'not proven: statement is not paired'). 2026-12-21: wwi-oltp-postgres 5163 -> 5175 and wwi-dw-postgres 631 -> 632 (main 726c85b9 measured 5167 and 631; the rest is the double-times-integer and whole-float rules of W2). Other runs above this file are left for the W0 baseline raise."
 }

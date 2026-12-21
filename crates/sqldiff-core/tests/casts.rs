@@ -159,6 +159,59 @@ fn decimal_and_float_to_integer() {
     check(TO_INT, Dialect::Postgres);
 }
 
+/// A float without a fraction (CEILING, FLOOR, and sums, differences and
+/// integer multiples of those) stored in an integer: nothing to drop or
+/// round, so the same on both sides. Any operand that may have a fraction
+/// brings the rounding difference back.
+#[test]
+fn whole_float_to_integer() {
+    let upd = |a: &str, b: &str| {
+        (
+            format!("!UPDATE dbo.M SET Q = {a} WHERE Id = 1;"),
+            format!("!UPDATE M SET Q = {b} WHERE Id = 1;"),
+        )
+    };
+    let cases = [
+        (upd("CEILING(F)", "CEILING(F)"), Eq),
+        (upd("1 + FLOOR(F)", "1 + FLOOR(F)"), Eq),
+        (upd("5 - CEILING(F * 10)", "5 - CEILING(F * 10)"), Eq),
+        (
+            upd("Q * (1 + FLOOR(F * 10))", "Q * (1 + FLOOR(F * 10))"),
+            Eq,
+        ),
+        (upd("B - Q - FLOOR(F)", "B - Q - FLOOR(F)"), Eq),
+        (upd("FLOOR(F) + CEILING(F)", "FLOOR(F) + CEILING(F)"), Eq),
+        // trunc of a whole float is that float.
+        (upd("Q * (1 + FLOOR(F))", "trunc(Q * (1 + FLOOR(F)))"), Eq),
+        (upd("1 + FLOOR(F)", "2 + FLOOR(F)"), Unknown),
+        (upd("1 + F", "1 + F"), Diff("equiv.cast-rounding")),
+        (upd("F * Q", "F * Q"), Diff("equiv.cast-rounding")),
+        (
+            upd("FLOOR(F) + F", "FLOOR(F) + F"),
+            Diff("equiv.cast-rounding"),
+        ),
+        (
+            upd("FLOOR(F) - F", "FLOOR(F) - F"),
+            Diff("equiv.cast-rounding"),
+        ),
+        // A decimal has a fraction, and a real is rounded apart.
+        (
+            upd("FLOOR(F) + D", "FLOOR(F) + D"),
+            Diff("equiv.cast-rounding"),
+        ),
+        (upd("FLOOR(F) * 0.5", "FLOOR(F) * 0.5"), Unknown),
+        (upd("FLOOR(F) / 2", "FLOOR(F) / 2"), Unknown),
+        (upd("FLOOR(F) + R", "FLOOR(F) + R"), Unknown),
+    ];
+    let cases: Vec<(&str, &str, Want)> = cases
+        .iter()
+        .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    check(&cases, Dialect::Postgres);
+    // Db2 for i products are not compared.
+    check(&[("F * Q", "F * Q", Unknown)], Dialect::Db2i);
+}
+
 /// Stored in an integer column or variable: the same rounding.
 #[test]
 fn implicit_conversion_to_integer() {
