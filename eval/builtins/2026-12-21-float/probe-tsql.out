@@ -1,0 +1,49 @@
+   
+- -
+underflow mul 0.0
+   
+- -
+sub 5.5626846462680035E-309
+   
+- -
+subx3 1.668805393880401E-308
+Msg 8115, Level 16, State 2, Line 1
+Arithmetic overflow error converting expression to data type float.
+Msg 8115, Level 16, State 2, Line 1
+Arithmetic overflow error converting expression to data type float.
+Msg 8134, Level 16, State 1, Line 1
+Divide by zero error encountered.
+Msg 8115, Level 16, State 2, Line 1
+Arithmetic overflow error converting expression to data type float.
+Msg 402, Level 16, State 1, Line 2
+The data types float and int are incompatible in the modulo operator.
+Msg 402, Level 16, State 1, Line 1
+The data types float and int are incompatible in the modulo operator.
+Warning: the floating point value '5e-324' is too small. It will be interpreted as 0.
+       
+- - - -
+denorm 0.0000000000000000e+000 0.0000000000000000e+000 0.0000000000000000e+000
+             
+- - - - - - -
+vals 8.0000000000000004e-001 3.0000000000000004e-001 3.3333333333333333e-002 2.9999999999999999e-002 1.2345678901234568e+018 9.0071992547409925e+014
+           
+- - - - - -
+types float float float float float
+         
+- - - - -
+tiny/3 7.4169128616906696e-309 4.9406564584124654e-324 0.0000000000000000e+000 0.0000000000000000e+000
+   
+- -
+a 2500
+   
+- -
+b -5
+   
+- -
+c 21
+   
+- -
+trunc 2
+   
+- -
+big 9007199254740992
