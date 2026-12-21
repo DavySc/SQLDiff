@@ -3850,8 +3850,11 @@ impl<'a> Canon<'a> {
 
     /// T-SQL CONVERT(varchar(n) / nvarchar(n), x, style) of a date or
     /// date-time `x`, for the styles `style_format` knows. Styles 21 and 121
-    /// print x's fraction digits, so they need x's declared type
-    /// (`declared_type`); without it they are not proven.
+    /// print x's fraction digits, and styles 20, 120 and 108 print a date
+    /// and a date-time differently, so they need x's declared type
+    /// (`declared_type`, or a clock read for the latter three); without it
+    /// they are not proven. Styles 23, 102, 111 and 112 print the date part
+    /// alone of either.
     fn tsql_convert_style(&mut self, c: &Call) -> R<Option<(Term, Option<Ty>)>> {
         if let (Some(ty), Expr::Str(text), Expr::Num(style)) =
             (convert_target(&c.args[0]), &c.args[1], &c.args[2])
@@ -3894,7 +3897,16 @@ impl<'a> Canon<'a> {
             },
             _ => return Ok(None),
         };
-        if matches!(style, Some(21 | 121)) && !self.declared_type(&c.args[1])? {
+        // Styles 20, 120 and 108 print a date and a date-time differently,
+        // and COALESCE or CASE over both is a date-time in T-SQL whatever
+        // operand the engine's type came from: they need x's declared type
+        // too, or a clock read, which is always a date-time.
+        let needs_declared = match style {
+            Some(21 | 121) => true,
+            Some(20 | 120 | 108) => !x.0.is("time"),
+            _ => false,
+        };
+        if needs_declared && !self.declared_type(&c.args[1])? {
             return Ok(None);
         }
         let Some((fmt, width)) = style.and_then(|st| style_format(of, st)) else {

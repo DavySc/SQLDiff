@@ -278,6 +278,54 @@ fn convert_styles() {
     ]);
 }
 
+/// COALESCE or CASE over a date and a date-time is a date-time in T-SQL
+/// (SQL Server 2022 prints `2024-03-05 00:00:00` for the date in style 120,
+/// PostgreSQL's to_char of the same COALESCE with 'YYYY-MM-DD' prints
+/// `2024-03-05`): styles that print the two differently are not proven on
+/// the type of one operand. A clock read is always a date-time.
+#[test]
+fn convert_styles_of_a_date_or_date_time_need_the_declared_type() {
+    let ymdhms = "'YYYY-MM-DD HH24:MI:SS'";
+    let mut cases: Vec<(String, String, Want)> = Vec::new();
+    for x in [
+        "COALESCE(Day, Dt)",
+        "COALESCE(Day, T)",
+        "CASE WHEN Q = 1 THEN Day ELSE T END",
+        "ISNULL(COALESCE(Day, T), Day)",
+    ] {
+        for st in [20, 120] {
+            cases.push((
+                format!("CONVERT(varchar(30), {x}, {st})"),
+                format!("to_char({x}, 'YYYY-MM-DD')"),
+                NotEq,
+            ));
+        }
+    }
+    cases.extend([
+        (
+            "CONVERT(varchar(30), COALESCE(Dt, Day), 108)".to_string(),
+            "to_char(COALESCE(Dt, Day), 'HH24:MI:SS')".to_string(),
+            NotEq,
+        ),
+        // Date-only styles print the same of either.
+        (
+            "CONVERT(varchar(30), COALESCE(Day, Dt), 23)".to_string(),
+            "to_char(COALESCE(Day, Dt), 'YYYY-MM-DD')".to_string(),
+            Eq(&[]),
+        ),
+        (
+            "CONVERT(varchar(30), ISNULL(Dt, Dt), 120)".to_string(),
+            format!("to_char(COALESCE(Dt, Dt), {ymdhms})"),
+            Eq(&[]),
+        ),
+    ]);
+    let cases: Vec<(&str, &str, Want)> = cases
+        .iter()
+        .map(|(a, b, w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    check(&cases);
+}
+
 /// Styles 21 and 121 print the type's own fraction digits.
 #[test]
 fn convert_styles_with_a_fraction() {
