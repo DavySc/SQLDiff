@@ -12531,14 +12531,18 @@ impl Arith {
 
 /// The PostgreSQL to_char format that prints what CONVERT(varchar, x, style)
 /// prints, and the text's length: the engine's table, for a date or a
-/// datetime / datetime2 (smalldatetime and time are left out).
+/// datetime / datetime2, and for smalldatetime in styles 21 and 121 only
+/// (eval/builtins/2026-12-21-styles121). Time and datetimeoffset are left out.
 fn style_format(dt: Dt, style: u32) -> Option<(&'static str, u32)> {
-    let date_only = match dt {
-        Dt::Date => true,
-        Dt::DateTime | Dt::DateTime2(_) => false,
+    use sqldiff_equiv::equiv::canon::StyleTy;
+    let ty = match dt {
+        Dt::Date => StyleTy::Date,
+        Dt::DateTime => StyleTy::DateTime,
+        Dt::SmallDateTime if matches!(style, 21 | 121) => StyleTy::SmallDateTime,
+        Dt::DateTime2(p) => StyleTy::DateTime2(Some(p)),
         _ => return None,
     };
-    sqldiff_equiv::equiv::canon::style_format(date_only, style)
+    sqldiff_equiv::equiv::canon::style_format(ty, style)
 }
 
 /// A T-SQL built-in whose result is always a string, so `+` next to a call
@@ -13816,7 +13820,7 @@ impl Cx<'_> {
                 Some(_) => "a value that is not a date".into(),
                 None => "a value of unknown type".into(),
             };
-            return refuse(self, format!("style {style} of {of} has no checked to_char format (checked: 20, 120, 23, 102, 111, 112 of date, datetime and datetime2; 108 of datetime and datetime2)."));
+            return refuse(self, format!("style {style} of {of} has no checked to_char format (checked: 20, 120, 23, 102, 111, 112 of date, datetime and datetime2; 108 of datetime and datetime2; 21 and 121 of date, datetime, smalldatetime and datetime2(0) to datetime2(6))."));
         };
         let x = self.expr(a[1]).trim().to_string();
         let out = format!("to_char({x}, '{fmt}')");

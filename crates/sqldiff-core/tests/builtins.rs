@@ -1,18 +1,23 @@
 //! T-SQL built-ins against the PostgreSQL forms the converter writes for
 //! them. Equal only where SQL Server 2022 and PostgreSQL 18 give the same
 //! value for every input of the types involved; the runs behind each case
-//! are in eval/builtins/2026-10-29 (styles.py, dateparts.py, probe*.sql).
+//! are in eval/builtins/2026-10-29 (styles.py, dateparts.py, probe*.sql) and,
+//! for CONVERT styles 21 and 121, eval/builtins/2026-12-21-styles121.
 
 use sqldiff_core::{diff, Artifact, Dialect, Options, Report, Verdict};
 
 const MS_DDL: &str = "CREATE TABLE dbo.M (Id int NOT NULL PRIMARY KEY, S varchar(20) NULL, C char(5) NULL, NC nchar(5) NULL,
   N nvarchar(max) NULL, T datetime2(3) NULL, Dt datetime NULL, Day date NULL, Tm time(3) NULL,
   Q int NULL, Dto datetimeoffset NULL, D decimal(10,2) NULL, F float NULL, S2 varchar(10) NULL,
-  B bigint NULL, W nvarchar(4000) NULL, V varchar(8000) NULL);";
+  B bigint NULL, W nvarchar(4000) NULL, V varchar(8000) NULL,
+  T0 datetime2(0) NULL, T6 datetime2(6) NULL, T7 datetime2(7) NULL, Sd smalldatetime NULL,
+  Txt varchar(40) NULL, Mix datetime NULL);";
 const PG_DDL: &str = "CREATE TABLE M (Id integer NOT NULL PRIMARY KEY, S varchar(20) NULL, C char(5) NULL, NC char(5) NULL,
   N text NULL, T timestamp(3) NULL, Dt timestamp(3) NULL, Day date NULL, Tm time(3) NULL,
   Q integer NULL, Dto timestamptz NULL, D decimal(10,2) NULL, F double precision NULL,
-  S2 varchar(10) NULL, B bigint NULL, W varchar(4000) NULL, V varchar(8000) NULL);";
+  S2 varchar(10) NULL, B bigint NULL, W varchar(4000) NULL, V varchar(8000) NULL,
+  T0 timestamp(0) NULL, T6 timestamp(6) NULL, T7 timestamp(6) NULL, Sd timestamp(0) NULL,
+  Txt varchar(40) NULL, Mix date NULL);";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Want {
@@ -271,6 +276,179 @@ fn convert_styles() {
             NotEq,
         ),
     ]);
+}
+
+/// Styles 21 and 121 print the type's own fraction digits.
+#[test]
+fn convert_styles_with_a_fraction() {
+    let base = "'YYYY-MM-DD HH24:MI:SS'";
+    let ms = "'YYYY-MM-DD HH24:MI:SS.MS'";
+    let ff = |p: u32| format!("'YYYY-MM-DD HH24:MI:SS.FF{p}'");
+    let conv = |style: u32, x: &str| format!("CONVERT(varchar(30), {x}, {style})");
+    let pg = |x: &str, f: &str| format!("to_char({x}, {f})");
+    let mut cases: Vec<(String, String, Want)> = Vec::new();
+    for st in [21, 121] {
+        cases.extend([
+            (conv(st, "Dt"), pg("Dt", ms), Eq(&[])),
+            (conv(st, "Sd"), pg("Sd", ms), Eq(&[])),
+            (conv(st, "T"), pg("T", &ff(3)), Eq(&[])),
+            (conv(st, "T6"), pg("T6", &ff(6)), Eq(&[])),
+            (conv(st, "T0"), pg("T0", base), Eq(&[])),
+            (
+                conv(st, "Day"),
+                "to_char(Day, 'YYYY-MM-DD')".into(),
+                Eq(&[]),
+            ),
+            (conv(st, "Dt"), pg("Dt", &ff(6)), NotEq),
+            (conv(st, "Dt"), pg("Dt", base), NotEq),
+            // MS and FF3 print the same text, but are not the same term.
+            (conv(st, "T"), pg("T", ms), NotEq),
+            (conv(st, "T0"), pg("T0", ms), NotEq),
+            // Seven digits, more than PostgreSQL keeps.
+            (conv(st, "T7"), pg("T7", &ff(6)), NotEq),
+            // The fraction formats are not taken of a date.
+            (conv(st, "Day"), pg("Day", ms), NotEq),
+            (conv(st, "Day"), pg("Day", &ff(3)), NotEq),
+            // A shorter target cuts the text.
+            (
+                format!("CONVERT(varchar(20), Dt, {st})"),
+                format!("CAST(to_char(Dt, {ms}) AS varchar(20))"),
+                Eq(&[]),
+            ),
+            (
+                format!("CONVERT(varchar(20), Dt, {st})"),
+                pg("Dt", ms),
+                NotEq,
+            ),
+        ]);
+    }
+    cases.extend([
+        // A fraction format is not taken of a PostgreSQL date, also where
+        // T-SQL's column is a datetime.
+        (conv(121, "Mix"), pg("Mix", ms), NotEq),
+        (conv(121, "Mix"), pg("Mix", &ff(3)), NotEq),
+        // T-SQL types these as the widest operand, datetime2(7) or a
+        // date-time: seven digits, or a time of day.
+        (
+            conv(121, "COALESCE(T, T7)"),
+            pg("COALESCE(T, T7)", &ff(3)),
+            NotEq,
+        ),
+        (
+            conv(121, "CASE WHEN Q = 1 THEN T ELSE T7 END"),
+            pg("CASE WHEN Q = 1 THEN T ELSE T7 END", &ff(3)),
+            NotEq,
+        ),
+        (
+            conv(121, "COALESCE(Day, Dt)"),
+            "to_char(COALESCE(Day, Dt), 'YYYY-MM-DD')".into(),
+            NotEq,
+        ),
+        (
+            conv(121, "ISNULL(COALESCE(T, T7), T)"),
+            pg("COALESCE(COALESCE(T, T7), T)", &ff(3)),
+            NotEq,
+        ),
+        (
+            conv(121, "DATEADD(day, 1, COALESCE(T, T7))"),
+            pg("COALESCE(T, T7) + make_interval(days => 1)", &ff(3)),
+            NotEq,
+        ),
+        // ISNULL takes its first argument's type, DATEADD its date's.
+        (
+            conv(121, "ISNULL(T, T0)"),
+            pg("COALESCE(T, T0)", &ff(3)),
+            Eq(&[]),
+        ),
+        (
+            conv(121, "DATEADD(day, 1, Dt)"),
+            pg("Dt + make_interval(days => 1)", ms),
+            Eq(&["ASM-DATEADD-RANGE"]),
+        ),
+        (
+            conv(121, "CAST(T0 AS datetime2(3))"),
+            pg("CAST(T0 AS timestamp(3))", &ff(3)),
+            Eq(&[]),
+        ),
+    ]);
+    let cases: Vec<(&str, &str, Want)> = cases
+        .iter()
+        .map(|(a, b, w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    check(&cases);
+}
+
+/// A derived table's column has the type of what it selects: declared for a
+/// column, not for a COALESCE. A derived column is not followed back to its
+/// source, so neither is proven.
+#[test]
+fn convert_styles_with_a_fraction_of_a_derived_column() {
+    let view = |inner: &str| {
+        diff(
+            &Artifact::new(
+                "a.sql",
+                Dialect::Tsql,
+                format!("CREATE VIEW dbo.V AS SELECT d.Id, CONVERT(varchar(30), d.y, 121) AS x FROM (SELECT Id, {inner} AS y FROM dbo.M) AS d;"),
+            ),
+            &Artifact::new(
+                "b.sql",
+                Dialect::Postgres,
+                format!("CREATE OR REPLACE VIEW V AS SELECT d.Id, to_char(d.y, 'YYYY-MM-DD HH24:MI:SS.FF3') AS x FROM (SELECT Id, {inner} AS y FROM M) AS d;"),
+            ),
+            &Options {
+                catalog_a: vec![Artifact::new("catalog.sql", Dialect::Tsql, MS_DDL)],
+                catalog_b: vec![Artifact::new("catalog.sql", Dialect::Postgres, PG_DDL)],
+                ..Options::default()
+            },
+        )
+        .verdict()
+    };
+    let equal = |v: Verdict| matches!(v, Verdict::Equal | Verdict::EqualUnderAssumptions);
+    assert!(!equal(view("COALESCE(T, T7)")));
+    assert!(!equal(view("T")));
+}
+
+/// A datetime2 of unknown precision has no format in styles 21 and 121.
+#[test]
+fn unknown_precision_has_no_fraction_format() {
+    use sqldiff_core::equiv::canon::{style_format, StyleTy};
+    for style in [21, 121] {
+        assert_eq!(style_format(StyleTy::DateTime2(None), style), None);
+        assert_eq!(style_format(StyleTy::DateTime2(Some(7)), style), None);
+    }
+}
+
+/// The same, where the text is written to a table.
+#[test]
+fn convert_styles_with_a_fraction_in_an_update() {
+    let update = |col: &str, format: &str| {
+        diff(
+            &Artifact::new(
+                "a.sql",
+                Dialect::Tsql,
+                format!("CREATE PROCEDURE dbo.p AS UPDATE dbo.M SET Txt = CONVERT(varchar(30), {col}, 121);"),
+            ),
+            &Artifact::new(
+                "b.sql",
+                Dialect::Postgres,
+                format!("CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN UPDATE M SET Txt = to_char({col}, 'YYYY-MM-DD HH24:MI:SS{format}'); END $$;"),
+            ),
+            &Options {
+                catalog_a: vec![Artifact::new("catalog.sql", Dialect::Tsql, MS_DDL)],
+                catalog_b: vec![Artifact::new("catalog.sql", Dialect::Postgres, PG_DDL)],
+                ..Options::default()
+            },
+        )
+        .verdict()
+    };
+    let equal = |v: Verdict| matches!(v, Verdict::Equal | Verdict::EqualUnderAssumptions);
+    assert!(equal(update("Dt", ".MS")), "{:?}", update("Dt", ".MS"));
+    assert!(!equal(update("Dt", ".FF6")));
+    assert!(!equal(update("Dt", "")));
+    assert!(equal(update("T", ".FF3")));
+    assert!(!equal(update("T", ".MS")));
+    assert!(!equal(update("T7", ".FF6")));
+    assert!(!equal(update("Day", ".MS")));
 }
 
 #[test]

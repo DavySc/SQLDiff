@@ -3494,26 +3494,34 @@ impl<'a> Canon<'a> {
                     Expr::Str(f) => Some(f.as_str()),
                     _ => None,
                 };
-                let date_only = match first_ty.map(|t| t.fam) {
-                    Some(Fam::Date) => Some(true),
-                    Some(Fam::Timestamp) => Some(false),
-                    _ => None,
-                };
-                match (fmt, date_only) {
-                    // Only the formats a T-SQL style prints, of the input
-                    // types it prints them for.
-                    (Some(f), Some(dt))
-                        if STYLES.iter().any(|&(st, fm, _)| {
-                            fm == f && style_format(dt, st).is_some_and(|x| x.0 == f)
-                        }) =>
-                    {
-                        let width = STYLES.iter().find(|x| x.1 == f).map(|x| x.2);
+                // Only the formats a T-SQL style prints, of the input types
+                // it prints them for. The fraction formats of styles 21 and
+                // 121 are taken of a timestamp only, whatever its precision:
+                // the term is PostgreSQL's to_char, and the T-SQL side makes
+                // it only where its own type prints the same digits.
+                let width = fmt.zip(first_ty).and_then(|(f, t)| {
+                    let ty = match t.fam {
+                        Fam::Date => StyleTy::Date,
+                        Fam::Timestamp => StyleTy::DateTime,
+                        _ => return None,
+                    };
+                    let listed = STYLES.iter().find(|&&(st, fm, _)| {
+                        fm == f && style_format(ty, st).is_some_and(|x| x.0 == f)
+                    });
+                    match listed {
+                        Some(x) => Some(x.2),
+                        None if t.fam == Fam::Timestamp => fraction_width(f),
+                        None => None,
+                    }
+                });
+                match (fmt, width) {
+                    (Some(f), Some(width)) => {
                         let x = args[0].0.clone();
                         (
                             n("datefmt", vec![a(f), x]),
                             Some(Ty {
                                 fam: Fam::VarChar,
-                                len: width,
+                                len: Some(width),
                                 scale: None,
                             }),
                         )
@@ -3804,8 +3812,46 @@ impl<'a> Canon<'a> {
         })
     }
 
+    /// Whether the type the engine gives `e` is T-SQL's own, down to the
+    /// precision: a declared column or variable, an explicit conversion, or
+    /// DATEADD or ISNULL of one. COALESCE, CASE and other expressions carry
+    /// the type of one operand, which T-SQL may widen (datetime2(3) with
+    /// datetime2(7) is datetime2(7)).
+    fn declared_type(&mut self, e: &Expr) -> R<bool> {
+        Ok(match e {
+            Expr::Var(v) => !v.starts_with("@@"),
+            // A column read through a derived table or a CTE (`sub:`, `rec:`)
+            // has the type the engine inferred for its expression: only a
+            // column of a catalog table, or a variable, is declared.
+            Expr::Name(p) => {
+                let t = self.resolve(p)?.0;
+                let catalog = || {
+                    let table = t.kid(0)?.atom()?;
+                    let col = t.kid(1)?.atom()?;
+                    if self.sub_bits.contains_key(table) {
+                        return None;
+                    }
+                    self.col_ty(table, col).0
+                };
+                t.is("sym") || t.is("col") && catalog().is_some()
+            }
+            Expr::Cast(..) => true,
+            Expr::Call(c) if c.name.len() == 1 && !c.over => {
+                match (lc(&c.name[0]).as_str(), c.args.len()) {
+                    ("convert", 2) => true,
+                    ("dateadd", 3) => self.declared_type(&c.args[2])?,
+                    ("isnull", 2) => self.declared_type(&c.args[0])?,
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
     /// T-SQL CONVERT(varchar(n) / nvarchar(n), x, style) of a date or
-    /// date-time `x`, for the styles `style_format` knows.
+    /// date-time `x`, for the styles `style_format` knows. Styles 21 and 121
+    /// print x's fraction digits, so they need x's declared type
+    /// (`declared_type`); without it they are not proven.
     fn tsql_convert_style(&mut self, c: &Call) -> R<Option<(Term, Option<Ty>)>> {
         if let (Some(ty), Expr::Str(text), Expr::Num(style)) =
             (convert_target(&c.args[0]), &c.args[1], &c.args[2])
@@ -3839,12 +3885,19 @@ impl<'a> Canon<'a> {
             _ => None,
         };
         let x = self.expr(&c.args[1])?;
-        let date_only = match x.1.map(|t| t.fam) {
-            Some(Fam::Date) => true,
-            Some(Fam::Timestamp) => false,
+        let of = match x.1 {
+            Some(t) if t.fam == Fam::Date => StyleTy::Date,
+            Some(t) if t.fam == Fam::Timestamp => match t.scale {
+                Some(300) => StyleTy::DateTime,
+                Some(60) => StyleTy::SmallDateTime,
+                _ => StyleTy::DateTime2(t.len),
+            },
             _ => return Ok(None),
         };
-        let Some((fmt, width)) = style.and_then(|st| style_format(date_only, st)) else {
+        if matches!(style, Some(21 | 121)) && !self.declared_type(&c.args[1])? {
+            return Ok(None);
+        }
+        let Some((fmt, width)) = style.and_then(|st| style_format(of, st)) else {
             return Ok(None);
         };
         let v = (
@@ -8318,13 +8371,62 @@ const STYLES: &[(u32, &str, u32)] = &[
     (108, "HH24:MI:SS", 8),
 ];
 
-/// The to_char format and text length of CONVERT(varchar, x, style), for a
-/// date (`date_only`) or a date-time (datetime, datetime2, smalldatetime).
-/// A date prints only its date part, also in styles 20 and 120; a time-only
-/// style of a date is an error in T-SQL. Shared with the converter.
-pub fn style_format(date_only: bool, style: u32) -> Option<(&'static str, u32)> {
+/// Styles 21 and 121 of datetime2(1) to datetime2(6): the to_char formats
+/// with that many fraction digits, `.FF1` first.
+const FRACTION_FORMATS: [&str; 6] = [
+    "YYYY-MM-DD HH24:MI:SS.FF1",
+    "YYYY-MM-DD HH24:MI:SS.FF2",
+    "YYYY-MM-DD HH24:MI:SS.FF3",
+    "YYYY-MM-DD HH24:MI:SS.FF4",
+    "YYYY-MM-DD HH24:MI:SS.FF5",
+    "YYYY-MM-DD HH24:MI:SS.FF6",
+];
+
+/// Styles 21 and 121 of datetime and smalldatetime: three fraction digits.
+const MILLIS_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.MS";
+
+/// The text length of a date-time format with a fraction, as styles 21 and
+/// 121 print it.
+fn fraction_width(fmt: &str) -> Option<u32> {
+    if fmt == MILLIS_FORMAT {
+        return Some(23);
+    }
+    let p = FRACTION_FORMATS.iter().position(|f| *f == fmt)?;
+    Some(21 + p as u32)
+}
+
+/// The T-SQL type of CONVERT's operand, as far as its printed text needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleTy {
+    Date,
+    DateTime,
+    SmallDateTime,
+    /// datetime2(p): `p` fractional digits, `None` where not known.
+    DateTime2(Option<u32>),
+}
+
+/// The to_char format and text length of CONVERT(varchar, x, style), for x
+/// of type `ty`. Styles 20, 120, 23, 102, 111, 112 and 108 tell only a date
+/// from a date-time: a date prints only its date part, also in styles 20 and
+/// 120; a time-only style of a date is an error in T-SQL. Styles 21 and 121
+/// print the type's fraction digits (eval/builtins/2026-12-21-styles121:
+/// SQL Server 2022 against PostgreSQL 18, 468 pairs): three for datetime and
+/// smalldatetime, p for datetime2(p); datetime2(7) prints seven, more than
+/// PostgreSQL keeps, and an unknown precision has no format. Shared with the
+/// converter.
+pub fn style_format(ty: StyleTy, style: u32) -> Option<(&'static str, u32)> {
+    if matches!(style, 21 | 121) {
+        let fmt = match ty {
+            StyleTy::Date => return Some(("YYYY-MM-DD", 10)),
+            StyleTy::DateTime | StyleTy::SmallDateTime => MILLIS_FORMAT,
+            StyleTy::DateTime2(Some(0)) => return Some(("YYYY-MM-DD HH24:MI:SS", 19)),
+            StyleTy::DateTime2(Some(p)) => *FRACTION_FORMATS.get(p as usize - 1)?,
+            StyleTy::DateTime2(None) => return None,
+        };
+        return Some((fmt, fraction_width(fmt)?));
+    }
     let &(_, fmt, width) = STYLES.iter().find(|x| x.0 == style)?;
-    match (date_only, style) {
+    match (ty == StyleTy::Date, style) {
         (true, 20 | 120) => Some(("YYYY-MM-DD", 10)),
         (true, 108) => None,
         _ => Some((fmt, width)),

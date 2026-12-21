@@ -2,14 +2,14 @@
 //! PostgreSQL 18 (eval/builtins/2026-10-29) convert and are proven by the
 //! engine; the rest are refused with a reason that says why.
 
-use sqldiff_convert::{convert, Conversion, Status};
+use sqldiff_convert::{convert, convert_with, Conversion, Status};
 use sqldiff_core::Dialect;
 
 /// One assignment in a procedure whose parameters and variables give every
 /// value a type.
 fn run(stmt: &str) -> (Conversion, String) {
     let src = format!(
-        "CREATE PROCEDURE dbo.p @s nvarchar(100), @d datetime2, @dt datetime, @day date, @sd smalldatetime
+        "CREATE PROCEDURE dbo.p @s nvarchar(100), @d datetime2, @dt datetime, @day date, @sd smalldatetime, @d0 datetime2(0), @d3 datetime2(3), @d6 datetime2(6), @d7 datetime2(7)
 AS
 BEGIN
     DECLARE @r nvarchar(max);
@@ -111,10 +111,34 @@ fn convert_styles() {
         "SET @r = CONVERT(nvarchar(10), @dt, 120);",
         "v_r := CAST(to_char(p_dt, 'YYYY-MM-DD HH24:MI:SS') AS varchar(10));",
     );
-    refused(
-        "SET @r = CONVERT(varchar(30), @d, 121);",
-        "style 121 of datetime2(7)",
-    );
+    // Styles 21 and 121 print the type's fraction digits.
+    for st in [21, 121] {
+        for (v, want) in [
+            ("@dt", "to_char(p_dt, 'YYYY-MM-DD HH24:MI:SS.MS')"),
+            ("@sd", "to_char(p_sd, 'YYYY-MM-DD HH24:MI:SS.MS')"),
+            ("@d0", "to_char(p_d0, 'YYYY-MM-DD HH24:MI:SS')"),
+            ("@d3", "to_char(p_d3, 'YYYY-MM-DD HH24:MI:SS.FF3')"),
+            ("@d6", "to_char(p_d6, 'YYYY-MM-DD HH24:MI:SS.FF6')"),
+            ("@day", "to_char(p_day, 'YYYY-MM-DD')"),
+        ] {
+            proven(
+                &format!("SET @r = CONVERT(varchar(30), {v}, {st});"),
+                &format!("v_r := {want};"),
+            );
+        }
+        proven(
+            &format!("SET @r = CONVERT(varchar(20), @dt, {st});"),
+            "v_r := CAST(to_char(p_dt, 'YYYY-MM-DD HH24:MI:SS.MS') AS varchar(20));",
+        );
+        refused(
+            &format!("SET @r = CONVERT(varchar(30), @d, {st});"),
+            &format!("style {st} of datetime2(7)"),
+        );
+        refused(
+            &format!("SET @r = CONVERT(varchar(30), @d7, {st});"),
+            &format!("style {st} of datetime2(7)"),
+        );
+    }
     refused(
         "SET @r = CONVERT(varchar(30), @sd, 120);",
         "style 120 of smalldatetime",
@@ -318,4 +342,46 @@ fn compact_date_literal_with_style_112() {
         let u = c.units.iter().find(|u| u.src.line == 4).unwrap();
         assert_eq!(u.status, Status::NotConverted, "{stmt}\n{}", c.output);
     }
+}
+
+/// Styles 21 and 121 of table columns: the column's type picks the format,
+/// and, with the catalogs of both sides, the engine proves the written value.
+#[test]
+fn convert_styles_with_a_fraction_of_columns() {
+    use sqldiff_core::{Artifact, Options};
+    let opts = Options {
+        catalog_a: vec![Artifact::new(
+            "a.sql",
+            Dialect::Tsql,
+            "CREATE TABLE dbo.t (s varchar(40) NULL, dt datetime NULL, d3 datetime2(3) NULL, d7 datetime2(7) NULL);",
+        )],
+        catalog_b: vec![Artifact::new(
+            "b.sql",
+            Dialect::Postgres,
+            "CREATE TABLE t (s varchar(40) NULL, dt timestamp(3) NULL, d3 timestamp(3) NULL, d7 timestamp(6) NULL);",
+        )],
+        ..Options::default()
+    };
+    let convert_col = |col: &str| {
+        let src = format!(
+            "CREATE TABLE dbo.t (s varchar(40) NULL, dt datetime NULL, d3 datetime2(3) NULL, d7 datetime2(7) NULL);
+GO
+CREATE PROCEDURE dbo.p AS
+BEGIN
+    UPDATE dbo.t SET s = CONVERT(varchar(30), {col}, 121);
+END
+"
+        );
+        convert_with(&src, Dialect::Tsql, Dialect::Postgres, &opts).unwrap()
+    };
+    for (col, format) in [("dt", "MS"), ("d3", "FF3")] {
+        let c = convert_col(col);
+        let want = format!("to_char({col}, 'YYYY-MM-DD HH24:MI:SS.{format}')");
+        assert!(c.output.contains(&want), "{}", c.output);
+        let u = c.units.iter().find(|u| u.src.line >= 3).unwrap();
+        assert_eq!(u.checked, Status::Converted, "{:?}", u.notes);
+    }
+    let c = convert_col("d7");
+    assert_eq!(c.counts.not_converted, 1, "{}", c.output);
+    assert!(!c.output.contains("to_char("), "{}", c.output);
 }
