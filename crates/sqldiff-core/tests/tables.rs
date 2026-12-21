@@ -642,3 +642,78 @@ fn a_partition_scheme_is_storage_when_the_keys_hold_its_column() {
     assert_ne!(r.verdict(), Verdict::EqualUnderAssumptions);
     assert!(!r.unknown_reasons.is_empty());
 }
+
+/// A unique index or key added later to a table the file partitions is
+/// built on the table's scheme, and SQL Server refuses it when its key lacks
+/// the partitioning column (Msg 1908, checked on SQL Server 2022): not
+/// compared. One that holds the column is compared as any other.
+#[test]
+fn a_unique_index_on_a_partitioned_table_needs_the_partitioning_column() {
+    let t = "CREATE TABLE dbo.M (K BIGINT NOT NULL, D DATE NOT NULL, Q INT NOT NULL,
+  CONSTRAINT PK_M PRIMARY KEY CLUSTERED (K, D)) ON [PS_Date] ([D]);
+GO
+";
+    let p = "CREATE TABLE M (K bigint NOT NULL, D date NOT NULL, Q integer NOT NULL,
+  CONSTRAINT PK_M PRIMARY KEY (K, D));
+";
+    let pix = "CREATE UNIQUE INDEX UX_M ON M (Q) NULLS NOT DISTINCT;";
+    for (ms, pg, needle) in [
+        (
+            "CREATE UNIQUE INDEX UX_M ON dbo.M (Q);",
+            pix,
+            "does not hold the partitioning column D",
+        ),
+        (
+            "ALTER TABLE dbo.M ADD CONSTRAINT UQ_M UNIQUE (Q);",
+            "ALTER TABLE M ADD CONSTRAINT UQ_M UNIQUE NULLS NOT DISTINCT (Q);",
+            "does not hold the partitioning column D",
+        ),
+        (
+            "CREATE UNIQUE INDEX UX_M ON dbo.M (Q) ON [PS_Date] ([D]);",
+            pix,
+            "whose column is not in the index key",
+        ),
+        // Placed on a filegroup it would be valid; this is not used.
+        (
+            "CREATE UNIQUE INDEX UX_M ON dbo.M (Q) ON [PRIMARY];",
+            pix,
+            "does not hold the partitioning column D",
+        ),
+    ] {
+        unknown(&format!("{t}{ms}\nGO\n"), &format!("{p}{pg}\n"), needle);
+    }
+    // With the column in the key, and for an index that is not unique, the
+    // comparison goes on as before.
+    equal(
+        &format!("{t}CREATE UNIQUE INDEX UX_M ON dbo.M (Q, D) ON [PS_Date] ([D]);\nGO\n"),
+        &format!("{p}CREATE UNIQUE INDEX UX_M ON M (Q, D) NULLS NOT DISTINCT;\n"),
+    );
+    let r = run(
+        &format!("{t}CREATE UNIQUE INDEX UX_M ON dbo.M (Q, D);\nGO\n"),
+        &format!("{p}CREATE UNIQUE INDEX UX_M ON M (Q) NULLS NOT DISTINCT;\n"),
+    );
+    assert_ne!(r.verdict(), Verdict::EqualUnderAssumptions);
+    assert_ne!(r.verdict(), Verdict::Equal);
+    let r = run(
+        &format!("{t}CREATE INDEX IX_M ON dbo.M (Q) ON [PS_Date] ([D]);\nGO\n"),
+        &format!("{p}CREATE INDEX IX_M ON M (Q);\n"),
+    );
+    assert!(
+        !r.unknown_reasons.iter().any(|x| x.contains("partition")),
+        "{:?}",
+        r.unknown_reasons
+    );
+    // The table's own statement may be one the model does not read: its
+    // scheme is still seen.
+    unknown(
+        &format!(
+            "{}CREATE UNIQUE INDEX UX_M ON dbo.M (Q);\nGO\n",
+            t.replace("Q INT NOT NULL,", "Q INT NOT NULL, X XML NULL,")
+        ),
+        &format!(
+            "{}{pix}\n",
+            p.replace("Q integer NOT NULL,", "Q integer NOT NULL, X xml NULL,")
+        ),
+        "does not hold the partitioning column D",
+    );
+}

@@ -107,7 +107,9 @@ the `sys` schema (`[sys].[geography]`). Clauses that only shape storage are
 passed over and listed as normalizations: filegroups (`ON [PRIMARY]`,
 `TEXTIMAGE_ON`), a partition scheme on the table or a key (`ON scheme
 (column)`: a partition function's ranges cover every value, so it places
-rows and rejects none), compression,
+rows and rejects none; a unique index or key added later in the file to a
+table on a scheme, or a unique index on a scheme, is not compared unless its
+key holds the partitioning column, SQL Server Msg 1908), compression,
 `CLUSTERED`/`NONCLUSTERED`, key sort orders, index fill options,
 `ROWGUIDCOL`, PostgreSQL `WITH (fillfactor …)` and `TABLESPACE`.
 

@@ -338,6 +338,29 @@ pub(super) fn filegroup(ts: &[Tok], i: usize, storage: &mut Vec<String>) -> R<us
 /// storage like a filegroup; its one rule on the table's shape, that a
 /// unique key holds the partitioning column, is checked by `parse` from
 /// `partition_cols`.
+/// The partitioning columns a T-SQL `CREATE TABLE` names, found without
+/// reading the rest of the statement (so also where `parse` refuses it):
+/// every `) ON scheme (columns)`, after the column list or a key's. `ON
+/// DELETE`, `ON [PRIMARY]` and `REFERENCES t (c)` do not have that shape.
+pub(super) fn partition_columns(ts: &[Tok]) -> Vec<Name> {
+    let mut out = Vec::new();
+    for i in 1..ts.len() {
+        if ts[i - 1].kind == K::RParen
+            && word(ts.get(i), "ON")
+            && ts.get(i + 1).and_then(name_of).is_some()
+            && ts.get(i + 2).is_some_and(|x| x.kind == K::LParen)
+        {
+            let end = close(ts, i + 2).unwrap_or(ts.len() - 1);
+            out.extend(
+                ts[i + 3..end.max(i + 3).min(ts.len())]
+                    .iter()
+                    .filter_map(name_of),
+            );
+        }
+    }
+    out
+}
+
 fn placement(ts: &[Tok], i: usize, t: &mut Table) -> R<usize> {
     if word(ts.get(i), "ON")
         && ts.get(i + 1).and_then(name_of).is_some()
