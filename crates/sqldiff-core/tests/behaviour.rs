@@ -562,17 +562,31 @@ fn temp_state(r: &Report) -> Vec<&sqldiff_core::Finding> {
 }
 
 /// Issue #514: the path that returns early reads the table on neither side,
-/// and the paths that read it do so on both.
-#[test]
-fn an_early_return_beside_a_reading_path_is_no_temp_state_difference() {
-    let r = early_exit_before_temp_reads(false);
-    assert!(temp_state(&r).is_empty(), "{:#?}", temp_state(&r));
+/// and the paths that read it do so on both. One spelling of a condition does
+/// not prove that the two dialects decide it alike, so the finding stays, at
+/// unknown, and says why.
+fn assert_capped_temp_state(r: &Report) {
+    let found = temp_state(r);
+    assert!(!found.is_empty(), "{:#?}", r.findings);
+    for f in found {
+        assert_eq!(f.verdict, Verdict::Unknown, "{f:#?}");
+        assert!(
+            f.witness
+                .contains("so there may be no input that takes both; whether the read differs"),
+            "{}",
+            f.witness
+        );
+    }
 }
 
 #[test]
-fn an_early_goto_beside_a_reading_path_is_no_temp_state_difference() {
-    let r = early_exit_before_temp_reads(true);
-    assert!(temp_state(&r).is_empty(), "{:#?}", temp_state(&r));
+fn an_early_return_beside_a_reading_path_is_an_unproven_temp_state_difference() {
+    assert_capped_temp_state(&early_exit_before_temp_reads(false));
+}
+
+#[test]
+fn an_early_goto_beside_a_reading_path_is_an_unproven_temp_state_difference() {
+    assert_capped_temp_state(&early_exit_before_temp_reads(true));
 }
 
 /// A procedure that reads a doubly-named table variable in one branch.

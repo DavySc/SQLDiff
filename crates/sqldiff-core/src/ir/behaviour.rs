@@ -22,6 +22,9 @@
 //! A converted routine raises where the converter refused a statement, so
 //! side B stops there. A divergence that only paths stopped at such a
 //! placeholder show is not proven, never different (see `Collector::emit`).
+//! The same cap holds for a temporary table read on one side only of two
+//! paths that decide a same-spelled condition differently (see
+//! `ReadPairing`).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -458,6 +461,18 @@ struct Div {
     assumptions: Vec<String>,
     /// Depends on the fate of effects (capped by `durability_unknown`).
     durability: bool,
+    /// Set for a read one side makes on a pair of paths that may be no one
+    /// input (see [`ReadPairing`]): the condition they decide differently.
+    unpaired: Option<String>,
+}
+
+/// Why the pairs that show a divergence do not prove it (see
+/// `Collector::emit`): either or both.
+struct Cap {
+    /// The source line named by the placeholder side B stopped at.
+    line: Option<usize>,
+    /// [`Div::unpaired`].
+    unpaired: Option<String>,
 }
 
 impl Div {
@@ -477,6 +492,7 @@ impl Div {
             text,
             assumptions: Vec::new(),
             durability: false,
+            unpaired: None,
         }
     }
 }
@@ -683,21 +699,27 @@ fn seen_states(all: &[Reads]) -> Seen {
 }
 
 /// What rule 7 of [`diff`] (`txn.temp-state`) needs to tell a read that one
-/// side does not make from two paths that no single input takes.
+/// side does not make from two paths that may be no one input.
 ///
 /// Where the sides' conditions are not identified, [`pairs`] compares every
 /// combination of outcomes, so a path of A that returns early is also set
-/// beside a path of B that does not and reads a temporary table. That pair
-/// says nothing about the table. A read made on one side only of a pair is
-/// therefore not reported when both of these hold:
+/// beside a path of B that does not and reads a temporary table. A read made
+/// on one side only of a pair is capped when both of these hold:
 ///
 /// * the two paths decide one condition differently, conditions met by their
 ///   spelling across the dialects ([`spelled_conditions`]); and
 /// * each side sees that read in the same states over all its outcomes, "not
 ///   made" being one of them ([`Seen`]). A read one side never makes, or
-///   makes on every path where the other does not, is still reported.
+///   makes on every path where the other does not, is not capped.
 ///
-/// This drops no comparison of two states (rows against empty), and it is
+/// Capped, not dropped: one spelling does not prove that the two dialects
+/// decide the condition alike on every input (T-SQL cuts a value to the
+/// length of an `nvarchar(10)` parameter and compares strings without their
+/// trailing spaces, often without case; PostgreSQL may do neither). So the
+/// divergence is still reported, but such a pair never makes it different
+/// (see `Collector::emit`); another pair that shows it without a cap does.
+///
+/// This caps no comparison of two states (rows against empty), and it is
 /// used by no other rule: a condition that differs between the sides is the
 /// statement-level comparison's finding on that `IF`.
 struct ReadPairing {
@@ -741,15 +763,20 @@ impl ReadPairing {
         }
     }
 
-    /// Whether outcomes `i` of A and `j` of B say nothing about a read of
-    /// `t` under `key` that only one of them makes.
-    fn spurious(&self, key: &str, t: &str, (i, j): (usize, usize)) -> bool {
+    /// Whether a read of `t` under `key` that only one of outcomes `i` of A
+    /// and `j` of B makes is capped: the position, in A's path signature, of
+    /// the condition the two decide differently.
+    fn unpaired(&self, key: &str, t: &str, (i, j): (usize, usize)) -> Option<usize> {
         let k = (key.to_string(), t.to_string());
         if self.seen_a.get(&k) != self.seen_b.get(&k) {
-            return false;
+            return None;
         }
         let ((x, fx), (y, fy)) = (&self.a[i], &self.b[j]);
-        !feasible_with(x, fx, y, fy)
+        if feasible_with(x, fx, y, fy) {
+            return None;
+        }
+        // Not feasible: the walk ended at the first decision that differs.
+        x.iter().zip(y).position(|(p, q)| p.1 != q.1)
     }
 }
 
@@ -857,12 +884,13 @@ fn spelling(
     out
 }
 
-/// Whether a pair of outcomes says nothing about a read (key, table).
-type Spurious<'f> = &'f dyn Fn(&str, &str) -> bool;
+/// [`ReadPairing::unpaired`] for one pair of outcomes and a read (key, table).
+type Unpaired<'f> = &'f dyn Fn(&str, &str) -> Option<usize>;
 
 /// Differences between one outcome of each side under one scenario. The
-/// text of a divergence is written only when `need(rule, anchor)`: a caller
-/// that already has the divergence from another outcome pair only counts it,
+/// text of a divergence is written only when `need(rule, anchor, unpaired)`
+/// (`unpaired`: whether [`Div::unpaired`] will be set): a caller that already
+/// has the divergence from another outcome pair only counts it,
 /// and writing the text for every pair of a branchy routine was most of the
 /// work.
 #[allow(clippy::too_many_arguments)]
@@ -873,15 +901,14 @@ fn diff(
     sc: &Kind,
     (oa, ra): (&Outcome, &Reads),
     (ob, rb): (&Outcome, &Reads),
-    need: &dyn Fn(&str, &str) -> bool,
+    need: &dyn Fn(&str, &str, bool) -> bool,
     al: &Align,
-    // Set where the outcomes are not paired by path: whether this pair says
-    // nothing about a read (key, table) only one side makes (see
-    // `ReadPairing`).
-    spurious: Option<Spurious>,
+    // Set where the outcomes are not paired by path: whether a read (key,
+    // table) only one side of this pair makes is capped (see `ReadPairing`).
+    unpaired: Option<Unpaired>,
 ) -> Vec<Div> {
     let text = |rule: &str, anchor: &str, f: &dyn Fn() -> String| {
-        if need(rule, anchor) {
+        if need(rule, anchor, false) {
             f()
         } else {
             String::new()
@@ -1104,7 +1131,7 @@ fn diff(
     // so does the durable state (transactional).
     if fault_key.is_some() {
         if let Some((k, fa, fb)) = control_diffs.first() {
-            let text = if need("error.control", k) || need("txn.durability", k) {
+            let text = if need("error.control", k, false) || need("txn.durability", k, false) {
                 format!(
                     "{} {}; {} {}",
                     sa.name(),
@@ -1263,18 +1290,29 @@ fn diff(
         }
     }
     // 7. Temporary state seen by aligned statements. One finding per
-    // statement (the first temporary table that differs): the scenario
-    // counts a divergence once per outcome pair.
-    let mut reported: Vec<&String> = Vec::new();
+    // statement (the first temporary table that differs and is not capped,
+    // else the first that differs): the scenario counts a divergence once
+    // per outcome pair.
+    let mut differ: Vec<(&String, &String, Option<usize>)> = Vec::new();
     for (k, t, _) in ra.symmetric_difference(rb) {
-        if reported.contains(&k) || sa.locate(k).is_none() || sb.locate(k).is_none() {
+        let at = differ.iter().position(|x| x.0 == k);
+        if at.is_some_and(|i| differ[i].2.is_none())
+            || sa.locate(k).is_none()
+            || sb.locate(k).is_none()
+        {
             continue;
         }
         let made = |r: &Reads| r.iter().any(|(x, y, _)| x == k && y == t);
-        if made(ra) != made(rb) && spurious.is_some_and(|f| f(k, t)) {
-            continue;
+        let cap = unpaired
+            .filter(|_| made(ra) != made(rb))
+            .and_then(|f| f(k, t));
+        match at {
+            None => differ.push((k, t, cap)),
+            Some(i) if cap.is_none() => differ[i] = (k, t, cap),
+            Some(_) => {}
         }
-        reported.push(k);
+    }
+    for (k, t, cap) in differ {
         let state = |r: &Reads| {
             r.iter()
                 .find(|(x, y, _)| x == k && y == t)
@@ -1284,23 +1322,30 @@ fn diff(
                 })
                 .unwrap_or("is not read")
         };
-        out.push(Div::new(
+        let text = if need("txn.temp-state", k, cap.is_some()) {
+            format!(
+                "{} reads the temporary table {}, which on {} {} and on {} {}",
+                sa.phrase(k),
+                t.to_lowercase(),
+                sa.name(),
+                state(ra),
+                sb.name(),
+                state(rb)
+            )
+        } else {
+            String::new()
+        };
+        let mut d = Div::new(
             "txn.temp-state",
             ChangeClass::Transactional,
             Severity::High,
             k,
-            text("txn.temp-state", k, &|| {
-                format!(
-                    "{} reads the temporary table {}, which on {} {} and on {} {}",
-                    sa.phrase(k),
-                    t.to_lowercase(),
-                    sa.name(),
-                    state(ra),
-                    sb.name(),
-                    state(rb)
-                )
-            }),
-        ));
+            text,
+        );
+        d.unpaired = cap
+            .and_then(|i| oa.signature.get(i))
+            .map(|(c, _)| super::interp::plain_cond(c).to_lowercase());
+        out.push(d);
     }
     out
 }
@@ -1771,9 +1816,9 @@ struct Collector<'x, 'a> {
     /// Side B's placeholders for statements the converter refused (T-SQL
     /// against PostgreSQL only): node and the source line it names.
     stops: BTreeMap<NodeId, usize>,
-    /// The divergences of `seen` that would be different but for such a
-    /// placeholder, with the index of their finding: a later scenario that
-    /// shows one without a placeholder replaces it.
+    /// The divergences of `seen` that would be different but for a [`Cap`],
+    /// with the index of their finding: a later scenario that shows one
+    /// without a cap replaces it.
     capped: HashMap<(String, String), usize>,
     /// Index in `out.findings` of the routine-wide finding of each rule.
     contract_at: HashMap<&'static str, usize>,
@@ -2220,7 +2265,10 @@ impl<'x, 'a> Collector<'x, 'a> {
     }
 
     /// The (rule, anchor) of every divergence between any pair of outcomes
-    /// of the two sides under the scenarios.
+    /// of the two sides under the scenarios, leaving out a read capped by
+    /// [`ReadPairing`]: only [`Self::persists`] reads this, to drop an
+    /// assumption from a finding, and such a pair shows nothing about that,
+    /// so the finding keeps the assumption.
     fn divergences_of(&self, sc: &Kind, scen_a: &Scenario, scen_b: &Scenario) -> Divergences {
         let (pa, pb) = self.outcomes(sc, scen_a, scen_b);
         let (ps, exact) = pairs(&pa, &pb);
@@ -2234,10 +2282,10 @@ impl<'x, 'a> Collector<'x, 'a> {
                 break;
             }
             let (a, b) = ((&pa[i], &ra[i]), (&pb[j], &rb[j]));
-            let spurious = |k: &str, t: &str| {
+            let unpaired = |k: &str, t: &str| {
                 pairing
                     .get_or_init(|| self.read_pairing((&pa, &ra), (&pb, &rb)))
-                    .spurious(k, t, (i, j))
+                    .unpaired(k, t, (i, j))
             };
             for x in diff(
                 &self.sa,
@@ -2246,11 +2294,13 @@ impl<'x, 'a> Collector<'x, 'a> {
                 sc,
                 a,
                 b,
-                &|_, _| false,
+                &|_, _, _| false,
                 &self.al,
-                (!exact).then_some(&spurious as Spurious),
+                (!exact).then_some(&unpaired as Unpaired),
             ) {
-                out.insert((x.rule, x.anchor));
+                if x.unpaired.is_none() {
+                    out.insert((x.rule, x.anchor));
+                }
             }
         }
         out
@@ -2272,13 +2322,13 @@ impl<'x, 'a> Collector<'x, 'a> {
     /// statement B ran first.
     fn seen_before_stop(
         &self,
-        d: &Div,
+        (rule, anchor): (&str, &str),
         (stop, _): (NodeId, usize),
         ob: &Outcome,
         ra: &Reads,
         rb: &Reads,
     ) -> bool {
-        if d.rule != "txn.temp-state" {
+        if rule != "txn.temp-state" {
             return false;
         }
         let before: Vec<NodeId> = ob
@@ -2288,7 +2338,7 @@ impl<'x, 'a> Collector<'x, 'a> {
             .take_while(|&n| n != stop)
             .collect();
         ra.symmetric_difference(rb)
-            .filter(|(k, _, _)| *k == d.anchor)
+            .filter(|(k, _, _)| k == anchor)
             .any(|(k, t, _)| {
                 ra.iter().any(|(x, y, _)| x == k && y == t)
                     && ob.temp_reads.iter().any(|(n, y, _)| {
@@ -2343,9 +2393,8 @@ impl<'x, 'a> Collector<'x, 'a> {
         // Once per outcome of B, not once per pair.
         let stops: Vec<Option<(NodeId, usize)>> = pb.iter().map(|o| self.stop(o)).collect();
         // Each divergence with the outcomes its finding shows, the number of
-        // pairs that show it, and the placeholder's source line while only
-        // pairs stopped at one do.
-        let mut found: Vec<(Div, &Outcome, &Outcome, usize, Option<usize>)> = Vec::new();
+        // pairs that show it, and the cap while only capped pairs do.
+        let mut found: Vec<(Div, &Outcome, &Outcome, usize, Option<Cap>)> = Vec::new();
         let mut compared = 0;
         for &(i, j) in &ps {
             if !self.spend() {
@@ -2357,20 +2406,25 @@ impl<'x, 'a> Collector<'x, 'a> {
             // Each divergence counts once per outcome pair.
             let mut here: Vec<(&str, String)> = Vec::new();
             // Text only for divergences that may still be emitted.
-            let need = |rule: &str, anchor: &str| {
+            let need = |rule: &str, anchor: &str, unpaired: bool| {
+                let capped = || {
+                    unpaired
+                        || stop.is_some_and(|at| {
+                            !self.seen_before_stop((rule, anchor), at, ob, &ra[i], &rb[j])
+                        })
+                };
                 let held = found.iter().any(|x| {
-                    x.0.rule == rule && x.0.anchor == anchor && (x.4.is_none() || stop.is_some())
+                    x.0.rule == rule && x.0.anchor == anchor && (x.4.is_none() || capped())
                 });
                 let key = (rule.to_string(), anchor.to_string());
                 !held
-                    && (!self.seen.contains(&key)
-                        || (stop.is_none() && self.capped.contains_key(&key)))
+                    && (!self.seen.contains(&key) || (self.capped.contains_key(&key) && !capped()))
             };
             let (a, b) = ((oa, &ra[i]), (ob, &rb[j]));
-            let spurious = |k: &str, t: &str| {
+            let unpaired = |k: &str, t: &str| {
                 pairing
                     .get_or_init(|| self.read_pairing((&pa, &ra), (&pb, &rb)))
-                    .spurious(k, t, (i, j))
+                    .unpaired(k, t, (i, j))
             };
             let ds = diff(
                 &self.sa,
@@ -2381,30 +2435,36 @@ impl<'x, 'a> Collector<'x, 'a> {
                 b,
                 &need,
                 &self.al,
-                (!exact).then_some(&spurious as Spurious),
+                (!exact).then_some(&unpaired as Unpaired),
             );
             for d in ds {
                 if here.contains(&(d.rule, d.anchor.clone())) {
                     continue;
                 }
                 here.push((d.rule, d.anchor.clone()));
-                let stopped = stop
-                    .filter(|&at| !self.seen_before_stop(&d, at, ob, &ra[i], &rb[j]))
+                let line = stop
+                    .filter(|&at| {
+                        !self.seen_before_stop((d.rule, &d.anchor), at, ob, &ra[i], &rb[j])
+                    })
                     .map(|(_, line)| line);
+                let cap = (line.is_some() || d.unpaired.is_some()).then(|| Cap {
+                    line,
+                    unpaired: d.unpaired.clone(),
+                });
                 if let Some(x) = found
                     .iter_mut()
                     .find(|x| x.0.rule == d.rule && x.0.anchor == d.anchor)
                 {
                     x.3 += 1;
-                    if x.4.is_some() && stopped.is_none() {
+                    if x.4.is_some() && cap.is_none() {
                         (x.0, x.1, x.2, x.4) = (d, oa, ob, None);
                     }
                 } else {
-                    found.push((d, oa, ob, 1, stopped));
+                    found.push((d, oa, ob, 1, cap));
                 }
             }
         }
-        for (d, oa, ob, hits, stopped) in found {
+        for (d, oa, ob, hits, cap) in found {
             self.emit(
                 &sc,
                 d,
@@ -2413,7 +2473,7 @@ impl<'x, 'a> Collector<'x, 'a> {
                 // Pairs left out may disagree: all agreeing is not known.
                 compared == combos && (exact || hits == combos),
                 Some((&scen_a, &scen_b)),
-                stopped,
+                cap,
             );
         }
         (pa, pb)
@@ -2422,14 +2482,20 @@ impl<'x, 'a> Collector<'x, 'a> {
     /// Adds the finding for divergence `d`, shown by outcomes `oa` and `ob`,
     /// once per (rule, anchor).
     ///
-    /// It is different only when every pair that could be one input shows it
-    /// (`all_agree`), nothing on the two paths is inexact or rests on an
-    /// untested fact, and some pair that shows it is not merely one where side
-    /// B stopped at a placeholder for a statement the converter refused
-    /// (`stopped`): what B would have done past it is not known, so that
-    /// divergence is capped at unknown, and a later scenario that shows it
-    /// without a placeholder replaces the finding. The cap lowers different
-    /// to unknown and nothing else.
+    /// It is different only when every compared pair shows it (`all_agree`),
+    /// nothing on the two paths is inexact or rests on an untested fact, and
+    /// some pair that shows it has no [`Cap`]. A pair is capped where side B
+    /// stopped at a placeholder for a statement the converter refused (what B
+    /// would have done past it is not known), and where one side alone makes a
+    /// temporary table read on two paths that may be no one input
+    /// ([`ReadPairing`]). If only capped pairs show it (`cap`), it is unknown,
+    /// and a later scenario that shows it without a cap replaces the finding.
+    ///
+    /// A capped pair counts towards `all_agree` like any other compared pair:
+    /// it shows the divergence, so it does not stand in the way of different,
+    /// and then one pair without a cap that shows it is enough. The cap lowers
+    /// different to unknown and nothing else; a caller-transaction divergence
+    /// keeps its verdict.
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -2439,13 +2505,12 @@ impl<'x, 'a> Collector<'x, 'a> {
         ob: &Outcome,
         all_agree: bool,
         scens: Option<(&Scenario, &Scenario)>,
-        // Set when only pairs whose side B stopped at a placeholder show the
-        // divergence: the source line the placeholder names.
-        stopped: Option<usize>,
+        // Set when only capped pairs show the divergence.
+        cap: Option<Cap>,
     ) {
         let key = (d.rule.to_string(), d.anchor.clone());
         let capped_at = self.capped.get(&key).copied();
-        if self.seen.contains(&key) && (capped_at.is_none() || stopped.is_some()) {
+        if self.seen.contains(&key) && (capped_at.is_none() || cap.is_some()) {
             return;
         }
         let imprecise = !oa.imprecise.is_empty() || !ob.imprecise.is_empty();
@@ -2462,13 +2527,13 @@ impl<'x, 'a> Collector<'x, 'a> {
             Verdict::Unknown
         } else if matches!(sc, Kind::CallerTxn) {
             Verdict::EqualUnderAssumptions
-        } else if all_agree && stopped.is_none() {
+        } else if all_agree && cap.is_none() {
             Verdict::Different
         } else {
             Verdict::Unknown
         };
-        // Only the placeholder keeps this one from being different.
-        let capped = stopped.is_some()
+        // Only the cap keeps this one from being different.
+        let capped = cap.is_some()
             && all_agree
             && !imprecise
             && !durability_unknown
@@ -2536,8 +2601,13 @@ impl<'x, 'a> Collector<'x, 'a> {
         if !all_agree {
             caveats.push("the outcome depends on which branch runs".into());
         }
-        if let Some(line) = stopped.filter(|_| !matches!(sc, Kind::CallerTxn)) {
-            caveats.push(placeholder_caveat(line));
+        if let Some(cap) = &cap {
+            if let Some(line) = cap.line.filter(|_| !matches!(sc, Kind::CallerTxn)) {
+                caveats.push(placeholder_caveat(line));
+            }
+            // Also with a caller transaction: without it the text would say
+            // that one input sees the read on one side only.
+            caveats.extend(cap.unpaired.as_deref().map(unpaired_caveat));
         }
         for u in &untested {
             caveats.push(format!(
@@ -2837,6 +2907,14 @@ fn placeholders(a: &SideIr, b: &SideIr) -> BTreeMap<NodeId, usize> {
 fn placeholder_caveat(line: usize) -> String {
     format!(
         "side B stopped at its placeholder for the statement at source line {line}, which was not converted, so what it would have done after it is not known"
+    )
+}
+
+/// Why a read only one path of a pair makes is not proven (see
+/// [`ReadPairing`]). `cond` is the condition the two paths decide differently.
+fn unpaired_caveat(cond: &str) -> String {
+    format!(
+        "the two paths compared here decide `{cond}` differently, so there may be no input that takes both; whether the read differs is not known"
     )
 }
 
@@ -4119,6 +4197,49 @@ mod cap_tests {
             assert!(!c.work_cap_used(), "not while muted");
         });
         assert!(c.work_cap_used());
+    }
+
+    /// A divergence every compared pair shows, but only capped pairs prove:
+    /// unknown with the reason, until a pair without a cap shows it.
+    #[test]
+    fn a_divergence_only_unpaired_reads_show_is_unknown() {
+        let art = crate::Artifact::new("a.sql", Dialect::Tsql, SRC);
+        let (a, b) = (
+            Analyzed::new(&art, Side::A, 3),
+            Analyzed::new(&art, Side::B, 3),
+        );
+        let env = Env::from_flips(&BTreeMap::new());
+        let file_work = FileWork {
+            start: sqldiff_model::work::now().total(),
+            cap: file_work_cap(1, 0),
+            offset: 0,
+        };
+        let (ra, rb) = (
+            routines_of(&a).first().cloned(),
+            routines_of(&b).first().cloned(),
+        );
+        let mut c = Collector::new(&a, &b, env, ra, rb, Rc::new(Cell::new(0)), file_work);
+        let div = || {
+            Div::new(
+                "txn.temp-state",
+                ChangeClass::Transactional,
+                Severity::High,
+                "k",
+                "the read differs".to_string(),
+            )
+        };
+        let cap = Cap {
+            line: None,
+            unpaired: Some("x = 1".to_string()),
+        };
+        let o = Outcome::empty();
+        c.emit(&Kind::Baseline, div(), &o, &o, true, None, Some(cap));
+        let f = &c.out.findings[0];
+        assert_eq!(f.verdict, Verdict::Unknown);
+        assert!(f.witness.contains("decide `x = 1` differently"), "{f:?}");
+        c.emit(&Kind::Baseline, div(), &o, &o, true, None, None);
+        assert_eq!(c.out.findings.len(), 1);
+        assert_eq!(c.out.findings[0].verdict, Verdict::Different);
     }
 }
 
