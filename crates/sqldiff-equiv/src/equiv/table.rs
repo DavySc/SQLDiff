@@ -1580,10 +1580,34 @@ pub mod asm {
         "ASM-FRACTIONAL-SECONDS",
         "No value depends on the 7th fraction digit of the seconds: the datetime2(7) and time(7) values stored, compared and computed are whole microseconds, which PostgreSQL's 6 digits hold exactly (PostgreSQL rounds a 7th digit away; data moved from SQL Server must carry none, or drop it the same way)",
     );
+    pub const DATETIME_TICK: (&str, &str) = (
+        "ASM-DATETIME-TICK",
+        "No value depends on T-SQL datetime's 1/300 s tick: the values stored in the datetime column are whole milliseconds as T-SQL shows them (ending in 0, 3 or 7), which PostgreSQL's timestamp(3) holds as shown, and nothing reads the third of a millisecond between a tick and what T-SQL shows for it (T-SQL keeps .003 as 3 1/3 ms and .007 as 6 2/3 ms: DATEDIFF and DATEPART in milliseconds or finer and a comparison with a datetime2 value see that, SQL Server 2022); a value with other milliseconds is rounded to a tick by T-SQL and kept by PostgreSQL; every statement that uses the column is compared on its own",
+    );
     pub const ANSI_NULL_DEFAULT: (&str, &str) = (
         "ASM-TSQL-ANSI-NULL-DEFAULT",
         "T-SQL columns declared without NULL or NOT NULL are nullable: ANSI_NULL_DFLT_ON is in effect when the table is created, as it is for ODBC, OLE DB and .NET connections and SSDT deployments",
     );
+}
+
+/// A T-SQL column of type `t` against a PostgreSQL column of type `p`:
+/// [`types`], and in a conversion check (not in a diff) T-SQL `datetime`
+/// against `timestamp(3)` is equal under `ASM-DATETIME-TICK` (Davy,
+/// 2026-12-21). T-SQL rounds what it stores to 1/300 s and shows it in whole
+/// milliseconds ending in 0, 3 or 7; `timestamp(3)` holds exactly those
+/// shown values and no others of the column's (probes:
+/// `eval/datetime-tick/`). Another precision on the PostgreSQL side stays a
+/// difference, and so do variables and parameters, which go through
+/// [`types`].
+pub fn column_types(t: &Ty, p: &Ty) -> TyCmp {
+    if matches!((t, p), (Ty::DateTime, Ty::Timestamp(3))) && super::compare::ci_collation() {
+        return TyCmp {
+            asms: vec![asm::DATETIME_TICK],
+            wider: Some("timestamps before 1753 or after year 9999, and infinity".into()),
+            diff: None,
+        };
+    }
+    types(t, p)
 }
 
 /// T-SQL type `t` against PostgreSQL type `p`.
@@ -2207,7 +2231,7 @@ fn compare_into(x: &Table, y: &Table, na: &str, nb: &str, ev: &mut Vec<Event>) -
         }
         let (ct, cp) = if tsql_a { (cx, cy) } else { (cy, cx) };
         let (tt, tp) = if tsql_a { (x, y) } else { (y, x) };
-        let tc = types(&ct.ty, &cp.ty);
+        let tc = column_types(&ct.ty, &cp.ty);
         for a in tc.asms {
             ev.push(Event::Asm(a));
         }
@@ -2725,5 +2749,29 @@ mod tests {
         // Other precisions still differ.
         assert!(types(&Ty::DateTime2(7), &Ty::Timestamp(3)).diff.is_some());
         assert!(types(&Ty::DateTime2(5), &Ty::Timestamp(6)).diff.is_some());
+    }
+
+    #[test]
+    fn datetime_column_against_timestamp_3_only_in_a_conversion_check() {
+        let (t, p) = (Ty::DateTime, Ty::Timestamp(3));
+        // A diff reports the 1/300 s rounding.
+        assert!(column_types(&t, &p).diff.is_some());
+        let _scope = super::super::compare::ci_collation_scope(true);
+        let c = column_types(&t, &p);
+        assert!(c.diff.is_none());
+        assert_eq!(c.asms, vec![asm::DATETIME_TICK]);
+        // PostgreSQL stores dates T-SQL datetime rejects.
+        assert!(c.wider.is_some_and(|w| w.contains("1753")));
+        // Only timestamp(3) holds exactly what T-SQL shows.
+        for digits in [0, 1, 2, 4, 5, 6] {
+            assert!(
+                column_types(&t, &Ty::Timestamp(digits)).diff.is_some(),
+                "{digits}"
+            );
+        }
+        assert!(column_types(&Ty::SmallDateTime, &p).diff.is_some());
+        assert!(column_types(&Ty::DateTime2(3), &p).asms.is_empty());
+        // Variables and parameters are not columns: they stay apart.
+        assert!(types(&t, &p).diff.is_some());
     }
 }
