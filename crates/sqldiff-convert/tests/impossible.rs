@@ -128,3 +128,31 @@ fn a_marked_unit_never_counts_as_converted() {
     assert!(c.counts.impossible == 1);
     assert_eq!(c.counts.converted + c.counts.assumptions, c.units.len() - 1);
 }
+
+#[test]
+fn xml_and_columnstore_indexes_are_marked() {
+    marked(
+        "CREATE PRIMARY XML INDEX px ON dbo.t (x);\n",
+        impossible::XML_INDEX,
+    );
+    marked(
+        "CREATE XML INDEX sx ON dbo.t (x) USING XML INDEX px FOR PATH;\n",
+        impossible::XML_INDEX,
+    );
+    marked(
+        "CREATE SELECTIVE XML INDEX sel ON dbo.t (x) FOR (p = '/a/b');\n",
+        impossible::XML_INDEX,
+    );
+    // Not valid T-SQL: the CREATE INDEX path names the feature all the same.
+    marked(
+        "CREATE NONCLUSTERED XML INDEX nx ON dbo.t (x);\n",
+        impossible::XML_INDEX,
+    );
+    marked(
+        "CREATE COLUMNSTORE INDEX i ON dbo.t (a);\n",
+        impossible::COLUMNSTORE,
+    );
+    let c = pg("CREATE INDEX i ON dbo.t (a);\n");
+    assert_eq!(c.counts.impossible, 0);
+    assert_eq!(c.counts.not_converted, 0, "{}", c.output);
+}

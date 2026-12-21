@@ -6723,7 +6723,9 @@ impl<'a> Cx<'a> {
                     .unwrap_or_default();
                 self.with_bit_cols(cols, |cx| cx.create_table(&ts))
             }
-            "UNIQUE" | "INDEX" | "CLUSTERED" | "NONCLUSTERED" => self.create_index(ts, &w1),
+            "UNIQUE" | "INDEX" | "CLUSTERED" | "NONCLUSTERED" | "COLUMNSTORE" => {
+                self.create_index(ts, &w1)
+            }
             "SCHEMA" => self.create_schema(&ts),
             "ROLE" => self.create_role(&ts),
             "SEQUENCE" => self.create_sequence(&ts, s[2..].to_vec()),
@@ -6761,6 +6763,8 @@ impl<'a> Cx<'a> {
             );
             return if t.is("COLUMNSTORE") {
                 impossible(sqldiff_units::impossible::COLUMNSTORE, why)
+            } else if t.is("XML") {
+                impossible(sqldiff_units::impossible::XML_INDEX, why)
             } else {
                 no(why)
             };
