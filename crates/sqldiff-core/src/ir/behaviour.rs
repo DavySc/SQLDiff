@@ -648,6 +648,214 @@ fn reads(s: &SideIr, o: &Outcome) -> Reads {
         .collect()
 }
 
+/// The states each read of a temporary object is seen in over all outcomes
+/// of one side; `None` when some outcome does not make the read.
+type Seen = BTreeMap<(String, String), BTreeSet<Option<TempState>>>;
+
+fn seen_states(all: &[Reads]) -> Seen {
+    let mut m = Seen::new();
+    // How many outcomes make each read: one pass, a routine can have
+    // hundreds of reads.
+    let mut made: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for r in all {
+        // A set ordered by (key, table, state): equal reads are neighbours.
+        let mut last = None;
+        for (k, t, st) in r {
+            m.entry((k.clone(), t.clone()))
+                .or_default()
+                .insert(Some(*st));
+            if last != Some((k, t)) {
+                *made.entry((k, t)).or_default() += 1;
+                last = Some((k, t));
+            }
+        }
+    }
+    for ((k, t), states) in &mut m {
+        if made.get(&(k.as_str(), t.as_str())) != Some(&all.len()) {
+            states.insert(None);
+        }
+    }
+    m
+}
+
+/// What rule 7 of [`diff`] (`txn.temp-state`) needs to tell a read that one
+/// side does not make from two paths that no single input takes.
+///
+/// Where the sides' conditions are not identified, [`pairs`] compares every
+/// combination of outcomes, so a path of A that returns early is also set
+/// beside a path of B that does not and reads a temporary table. That pair
+/// says nothing about the table. A read made on one side only of a pair is
+/// therefore not reported when both of these hold:
+///
+/// * the two paths decide one condition differently, conditions met by their
+///   spelling across the dialects ([`spelled_conditions`]); and
+/// * each side sees that read in the same states over all its outcomes, "not
+///   made" being one of them ([`Seen`]). A read one side never makes, or
+///   makes on every path where the other does not, is still reported.
+///
+/// This drops no comparison of two states (rows against empty), and it is
+/// used by no other rule: a condition that differs between the sides is the
+/// statement-level comparison's finding on that `IF`.
+struct ReadPairing {
+    /// Each outcome's decisions as [`feasible_with`] reads them, made once
+    /// per outcome: a routine can compare millions of pairs.
+    a: Vec<Decided>,
+    b: Vec<Decided>,
+    seen_a: Seen,
+    seen_b: Seen,
+}
+
+/// A path's decisions by condition number, and their [`once_flags`].
+type Decided = (Vec<(u32, bool)>, Vec<bool>);
+
+impl ReadPairing {
+    fn new(
+        spelled: &(HashMap<String, u32>, HashMap<String, u32>),
+        (pa, ra): (&[Outcome], &[Reads]),
+        (pb, rb): (&[Outcome], &[Reads]),
+    ) -> ReadPairing {
+        // A condition without a shared spelling gets a number of its own on
+        // each side, which ends the walk of `feasible_with` with "feasible".
+        let decided = |all: &[Outcome], m: &HashMap<String, u32>, own: u32| -> Vec<Decided> {
+            all.iter()
+                .map(|o| {
+                    let ids: Vec<(u32, bool)> = o
+                        .signature
+                        .iter()
+                        .map(|(c, v)| (m.get(&**c).copied().unwrap_or(own), *v))
+                        .collect();
+                    let once = once_flags(&ids);
+                    (ids, once)
+                })
+                .collect()
+        };
+        ReadPairing {
+            a: decided(pa, &spelled.0, u32::MAX),
+            b: decided(pb, &spelled.1, u32::MAX - 1),
+            seen_a: seen_states(ra),
+            seen_b: seen_states(rb),
+        }
+    }
+
+    /// Whether outcomes `i` of A and `j` of B say nothing about a read of
+    /// `t` under `key` that only one of them makes.
+    fn spurious(&self, key: &str, t: &str, (i, j): (usize, usize)) -> bool {
+        let k = (key.to_string(), t.to_string());
+        if self.seen_a.get(&k) != self.seen_b.get(&k) {
+            return false;
+        }
+        let ((x, fx), (y, fy)) = (&self.a[i], &self.b[j]);
+        !feasible_with(x, fx, y, fy)
+    }
+}
+
+/// Numbers the conditions of both graphs so that one condition written in
+/// the two dialects gets one number: keyword case, quoting, default schemas,
+/// `pg_temp`, the `N` of a string literal, variable and parameter prefixes,
+/// and a table variable's converted table name are not compared. String
+/// literals are compared as written. The maps go from the condition text a
+/// path signature holds to that number; a text that two differently spelled
+/// conditions share has none.
+fn spelled_conditions(sa: &SideIr, sb: &SideIr) -> (HashMap<String, u32>, HashMap<String, u32>) {
+    let mut numbers: BTreeMap<Vec<String>, u32> = BTreeMap::new();
+    let mut of = |s: &SideIr, other: &SideIr| -> HashMap<String, u32> {
+        let temps = other_temps(s.a, other.a);
+        // One graph is one routine: its name is read once, not per test.
+        let routine: OnceCell<Option<String>> = OnceCell::new();
+        let mut m: BTreeMap<String, Option<u32>> = BTreeMap::new();
+        for n in &s.cfg.nodes {
+            let super::cfg::Op::Test {
+                test: super::cfg::Test::Unknown(t),
+                ..
+            } = &n.op
+            else {
+                continue;
+            };
+            // A node much longer than its condition is a whole statement,
+            // not the condition: not read, since lexing every such body
+            // once per test is quadratic.
+            let short = |syn: &&SyntaxNode| usize::from(syn.text_range().len()) <= 4 * t.len() + 64;
+            let id = n.syntax.as_ref().filter(short).and_then(|syn| {
+                let words: Vec<String> =
+                    ast::sig_tokens(syn).map(|x| x.text().to_string()).collect();
+                // The node must be the condition itself, not a statement it
+                // was taken from: two tests of one node must not share.
+                (norm_cond(&words.join(" ")) == norm_cond(super::interp::plain_cond(t))).then(
+                    || {
+                        let routine = routine.get_or_init(|| {
+                            syn.ancestors()
+                                .find(|x| x.kind() == sqldiff_syntax::SyntaxKind::ROUTINE)
+                                .and_then(|x| ast::routine_name(&x))
+                        });
+                        let next = numbers.len() as u32;
+                        *numbers
+                            .entry(spelling(s.a.dialect(), routine.as_deref(), &words, &temps))
+                            .or_insert(next)
+                    },
+                )
+            });
+            let slot = m.entry(t.to_string()).or_insert(id);
+            if *slot != id {
+                *slot = None;
+            }
+        }
+        m.into_iter().filter_map(|(t, id)| Some((t, id?))).collect()
+    };
+    let a = of(sa, sb);
+    let b = of(sb, sa);
+    (a, b)
+}
+
+/// The tokens of one condition with what only the dialect spells removed.
+/// `temps`: the other side's temporary tables, which a table variable of the
+/// T-SQL routine `routine` may have been converted to.
+fn spelling(
+    dialect: Dialect,
+    routine: Option<&str>,
+    words: &[String],
+    temps: &HashSet<String>,
+) -> Vec<String> {
+    let tsql = dialect == Dialect::Tsql;
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        i += 1;
+        if w.starts_with('\'') {
+            out.push(w.clone());
+            continue;
+        }
+        if w.starts_with("N'") || w.starts_with("n'") {
+            out.push(w[1..].to_string());
+            continue;
+        }
+        let w = w.to_lowercase().replace(['[', ']', '"'], "");
+        if matches!(w.as_str(), "dbo" | "public" | "pg_temp")
+            && words.get(i).is_some_and(|x| x == ".")
+        {
+            i += 1;
+            continue;
+        }
+        if tsql && w.starts_with('@') {
+            let t = crate::classify::table_variable_table(routine, &w).to_lowercase();
+            out.push(if temps.contains(&t) {
+                t
+            } else {
+                w.trim_start_matches('@').to_string()
+            });
+            continue;
+        }
+        let local = (!tsql)
+            .then(|| w.strip_prefix("p_").or_else(|| w.strip_prefix("v_")))
+            .flatten();
+        out.push(local.map_or(w.clone(), str::to_string));
+    }
+    out
+}
+
+/// Whether a pair of outcomes says nothing about a read (key, table).
+type Spurious<'f> = &'f dyn Fn(&str, &str) -> bool;
+
 /// Differences between one outcome of each side under one scenario. The
 /// text of a divergence is written only when `need(rule, anchor)`: a caller
 /// that already has the divergence from another outcome pair only counts it,
@@ -663,6 +871,10 @@ fn diff(
     (ob, rb): (&Outcome, &Reads),
     need: &dyn Fn(&str, &str) -> bool,
     al: &Align,
+    // Set where the outcomes are not paired by path: whether this pair says
+    // nothing about a read (key, table) only one side makes (see
+    // `ReadPairing`).
+    spurious: Option<Spurious>,
 ) -> Vec<Div> {
     let text = |rule: &str, anchor: &str, f: &dyn Fn() -> String| {
         if need(rule, anchor) {
@@ -1052,6 +1264,10 @@ fn diff(
     let mut reported: Vec<&String> = Vec::new();
     for (k, t, _) in ra.symmetric_difference(rb) {
         if reported.contains(&k) || sa.locate(k).is_none() || sb.locate(k).is_none() {
+            continue;
+        }
+        let made = |r: &Reads| r.iter().any(|(x, y, _)| x == k && y == t);
+        if made(ra) != made(rb) && spurious.is_some_and(|f| f(k, t)) {
             continue;
         }
         reported.push(k);
@@ -1556,6 +1772,9 @@ struct Collector<'x, 'a> {
     xa: RefCell<Vec<Rc<Explorer>>>,
     xb: RefCell<Vec<Rc<Explorer>>>,
     al: Align,
+    /// The conditions of both sides numbered by spelling (see
+    /// [`spelled_conditions`]), made when first needed.
+    spelled: OnceCell<(HashMap<String, u32>, HashMap<String, u32>)>,
     /// The effect keys of both sides, which both sides' runs number alike.
     keys: KeyUniverse,
     /// Some scenario had no outcome on a side, or an outcome or finding
@@ -1715,6 +1934,7 @@ impl<'x, 'a> Collector<'x, 'a> {
             xa: RefCell::new(Vec::new()),
             xb: RefCell::new(Vec::new()),
             al,
+            spelled: OnceCell::new(),
             keys,
             incomplete: false,
             prior: Rc::new(HashSet::new()),
@@ -1989,15 +2209,22 @@ impl<'x, 'a> Collector<'x, 'a> {
     /// of the two sides under the scenarios.
     fn divergences_of(&self, sc: &Kind, scen_a: &Scenario, scen_b: &Scenario) -> Divergences {
         let (pa, pb) = self.outcomes(sc, scen_a, scen_b);
-        let (ps, _) = pairs(&pa, &pb);
+        let (ps, exact) = pairs(&pa, &pb);
         let ra: Vec<Reads> = pa.iter().map(|o| reads(&self.sa, o)).collect();
         let rb: Vec<Reads> = pb.iter().map(|o| reads(&self.sb, o)).collect();
+        // Made at the first read only one side of a pair makes.
+        let pairing = OnceCell::new();
         let mut out = BTreeSet::new();
         for &(i, j) in &ps {
             if !self.spend() {
                 break;
             }
             let (a, b) = ((&pa[i], &ra[i]), (&pb[j], &rb[j]));
+            let spurious = |k: &str, t: &str| {
+                pairing
+                    .get_or_init(|| self.read_pairing((&pa, &ra), (&pb, &rb)))
+                    .spurious(k, t, (i, j))
+            };
             for x in diff(
                 &self.sa,
                 &self.sb,
@@ -2007,11 +2234,19 @@ impl<'x, 'a> Collector<'x, 'a> {
                 b,
                 &|_, _| false,
                 &self.al,
+                (!exact).then_some(&spurious as Spurious),
             ) {
                 out.insert((x.rule, x.anchor));
             }
         }
         out
+    }
+
+    fn read_pairing(&self, a: (&[Outcome], &[Reads]), b: (&[Outcome], &[Reads])) -> ReadPairing {
+        let spelled = self
+            .spelled
+            .get_or_init(|| spelled_conditions(&self.sa, &self.sb));
+        ReadPairing::new(spelled, a, b)
     }
 
     fn run(
@@ -2048,6 +2283,8 @@ impl<'x, 'a> Collector<'x, 'a> {
         let combos = ps.len();
         let ra: Vec<Reads> = pa.iter().map(|o| reads(&self.sa, o)).collect();
         let rb: Vec<Reads> = pb.iter().map(|o| reads(&self.sb, o)).collect();
+        // Made at the first read only one side of a pair makes.
+        let pairing = OnceCell::new();
         let mut found: Vec<(Div, &Outcome, &Outcome, usize)> = Vec::new();
         let mut compared = 0;
         for &(i, j) in &ps {
@@ -2066,7 +2303,22 @@ impl<'x, 'a> Collector<'x, 'a> {
                     && !self.seen.contains(&(rule.to_string(), anchor.to_string()))
             };
             let (a, b) = ((oa, &ra[i]), (ob, &rb[j]));
-            let ds = diff(&self.sa, &self.sb, &self.splits, &sc, a, b, &need, &self.al);
+            let spurious = |k: &str, t: &str| {
+                pairing
+                    .get_or_init(|| self.read_pairing((&pa, &ra), (&pb, &rb)))
+                    .spurious(k, t, (i, j))
+            };
+            let ds = diff(
+                &self.sa,
+                &self.sb,
+                &self.splits,
+                &sc,
+                a,
+                b,
+                &need,
+                &self.al,
+                (!exact).then_some(&spurious as Spurious),
+            );
             for d in ds {
                 if here.contains(&(d.rule, d.anchor.clone())) {
                     continue;

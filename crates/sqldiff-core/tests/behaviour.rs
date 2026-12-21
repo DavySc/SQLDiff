@@ -450,3 +450,220 @@ $$;
         );
     }
 }
+
+/// The T-SQL of issue #514 and the PostgreSQL the converter writes for it:
+/// an early exit ahead of three branches that each name a table variable
+/// twice. The early exit is `RETURN`, or `GOTO` to a label at the end.
+fn early_exit_before_temp_reads(goto: bool) -> Report {
+    let update = "UPDATE t SET [Order] = t.Pos FROM @t t WHERE t.Selected = 1 AND EXISTS (SELECT 1 FROM @t x WHERE x.Pos < t.Pos)";
+    let (leave, label) = if goto {
+        ("GOTO Logging", "  Logging:\n  RETURN @rc\n")
+    } else {
+        ("RETURN @rc", "")
+    };
+    let tsql = format!(
+        "CREATE PROCEDURE dbo.p @o nvarchar(10) = NULL
+AS
+BEGIN
+  DECLARE @rc int = 0;
+  DECLARE @e TABLE (Sev int);
+  DECLARE @t TABLE (ID int PRIMARY KEY, Name nvarchar(100), [Order] int, Pos int, Selected bit);
+  INSERT INTO @t (ID, Name, Pos, Selected) VALUES (1, N'a', 2, 1);
+  IF @o NOT IN (N'A', N'B') INSERT INTO @e (Sev) VALUES (16);
+  IF EXISTS (SELECT * FROM @e WHERE Sev >= 16)
+  BEGIN
+    SET @rc = 50000;
+    {leave}
+  END
+  IF @o IS NULL
+  BEGIN
+    {update}
+  END
+  ELSE
+  IF @o = N'A'
+  BEGIN
+    {update}
+  END
+  ELSE
+  IF @o = N'B'
+  BEGIN
+    {update}
+  END
+{label}END
+"
+    );
+    let update = "UPDATE pg_temp.tv__dbo__p__t t SET \"Order\" = t.Pos WHERE t.Selected = TRUE AND EXISTS (SELECT 1 FROM pg_temp.tv__dbo__p__t x WHERE x.Pos < t.Pos);";
+    let (open, leave, close, end) = if goto {
+        (
+            "<<goto_logging>>\n  BEGIN",
+            "EXIT goto_logging;",
+            "END;",
+            "return_code := COALESCE(v_rc, 0);\n  RETURN;",
+        )
+    } else {
+        (
+            "",
+            "return_code := COALESCE(v_rc, 0);\n      RETURN;",
+            "",
+            "",
+        )
+    };
+    let pg = format!(
+        "CREATE OR REPLACE PROCEDURE p(p_o varchar(10) DEFAULT NULL, INOUT return_code integer DEFAULT NULL)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_rc integer;
+BEGIN
+  return_code := 0;
+  v_rc := 0;
+  DROP TABLE IF EXISTS pg_temp.tv__dbo__p__e;
+  CREATE TEMP TABLE pg_temp.tv__dbo__p__e (Sev integer);
+  DROP TABLE IF EXISTS pg_temp.tv__dbo__p__t;
+  CREATE TEMP TABLE pg_temp.tv__dbo__p__t (ID integer PRIMARY KEY, Name varchar(100), \"Order\" integer, Pos integer, Selected boolean);
+  INSERT INTO pg_temp.tv__dbo__p__t (ID, Name, Pos, Selected) VALUES (1, 'a', 2, TRUE);
+  IF p_o NOT IN ('A', 'B') THEN
+    INSERT INTO pg_temp.tv__dbo__p__e (Sev) VALUES (16);
+  END IF;
+  {open}
+    IF EXISTS (SELECT * FROM pg_temp.tv__dbo__p__e WHERE Sev >= 16) THEN
+      v_rc := 50000;
+      {leave}
+    END IF;
+    IF p_o IS NULL THEN
+      {update}
+    ELSIF p_o = 'A' THEN
+      {update}
+    ELSIF p_o = 'B' THEN
+      {update}
+    END IF;
+  {close}
+  {end}
+END;
+$$;
+"
+    );
+    tsql_against_pg(&tsql, &pg)
+}
+
+fn tsql_against_pg(tsql: &str, pg: &str) -> Report {
+    diff(
+        &Artifact::new("p.sql", Dialect::Tsql, tsql),
+        &Artifact::new("p.pg.sql", Dialect::Postgres, pg),
+        &Options::default(),
+    )
+}
+
+fn temp_state(r: &Report) -> Vec<&sqldiff_core::Finding> {
+    r.findings
+        .iter()
+        .filter(|f| f.rule == "txn.temp-state")
+        .collect()
+}
+
+/// Issue #514: the path that returns early reads the table on neither side,
+/// and the paths that read it do so on both.
+#[test]
+fn an_early_return_beside_a_reading_path_is_no_temp_state_difference() {
+    let r = early_exit_before_temp_reads(false);
+    assert!(temp_state(&r).is_empty(), "{:#?}", temp_state(&r));
+}
+
+#[test]
+fn an_early_goto_beside_a_reading_path_is_no_temp_state_difference() {
+    let r = early_exit_before_temp_reads(true);
+    assert!(temp_state(&r).is_empty(), "{:#?}", temp_state(&r));
+}
+
+/// A procedure that reads a doubly-named table variable in one branch.
+fn branch_read(a_branches: &str, b_branches: &str) -> Report {
+    let tsql = format!(
+        "CREATE PROCEDURE dbo.p @o int
+AS
+BEGIN
+  DECLARE @t TABLE (Pos int);
+  INSERT INTO @t (Pos) VALUES (1);
+{a_branches}
+END
+"
+    );
+    let pg = format!(
+        "CREATE PROCEDURE p(p_o integer)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  DROP TABLE IF EXISTS pg_temp.tv__dbo__p__t;
+  CREATE TEMP TABLE pg_temp.tv__dbo__p__t (Pos integer);
+  INSERT INTO pg_temp.tv__dbo__p__t (Pos) VALUES (1);
+{b_branches}
+END;
+$$;
+"
+    );
+    tsql_against_pg(&tsql, &pg)
+}
+
+const A_READ: &str =
+    "UPDATE t SET Pos = t.Pos + 1 FROM @t t WHERE EXISTS (SELECT 1 FROM @t x WHERE x.Pos < t.Pos)";
+const B_READ: &str = "UPDATE pg_temp.tv__dbo__p__t t SET Pos = t.Pos + 1 WHERE EXISTS (SELECT 1 FROM pg_temp.tv__dbo__p__t x WHERE x.Pos < t.Pos);";
+
+/// The read is made on the other branch: under the same decision one side
+/// reads the table and the other does not.
+#[test]
+fn a_temp_read_moved_to_the_other_branch_is_reported() {
+    let r = branch_read(
+        &format!("  IF @o = 1\n  BEGIN\n    {A_READ}\n  END"),
+        &format!("  IF p_o = 1 THEN\n  ELSE\n    {B_READ}\n  END IF;"),
+    );
+    assert!(!temp_state(&r).is_empty(), "{:#?}", r.findings);
+}
+
+/// A read one side makes on every path and the other only on some is
+/// reported.
+#[test]
+fn a_temp_read_moved_out_of_its_branch_is_reported() {
+    let r = branch_read(
+        &format!("  IF @o = 1\n  BEGIN\n    {A_READ}\n  END"),
+        &format!("  {B_READ}"),
+    );
+    assert!(!temp_state(&r).is_empty(), "{:#?}", r.findings);
+}
+
+/// A state difference at a doubly-named table stays a difference: a table
+/// variable keeps its rows through ROLLBACK, the temporary table does not.
+#[test]
+fn a_rolled_back_temp_table_read_twice_is_different() {
+    let tsql = format!(
+        "CREATE PROCEDURE dbo.p
+AS
+BEGIN
+  DECLARE @t TABLE (Pos int);
+  BEGIN TRANSACTION;
+  INSERT INTO @t (Pos) VALUES (1);
+  ROLLBACK TRANSACTION;
+  {A_READ};
+END
+"
+    );
+    let pg = format!(
+        "CREATE PROCEDURE p()
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  CREATE TEMP TABLE tv__dbo__p__t (Pos integer);
+  INSERT INTO pg_temp.tv__dbo__p__t (Pos) VALUES (1);
+  ROLLBACK;
+  {B_READ}
+END;
+$$;
+"
+    );
+    let r = tsql_against_pg(&tsql, &pg);
+    assert!(
+        temp_state(&r)
+            .iter()
+            .any(|f| f.verdict == Verdict::Different),
+        "{:#?}",
+        r.findings
+    );
+}
