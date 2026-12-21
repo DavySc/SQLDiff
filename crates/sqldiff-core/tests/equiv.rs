@@ -1593,6 +1593,86 @@ fn routine_clock_is_not_per_statement() {
     );
 }
 
+/// PostgreSQL fixes statement_timestamp() per client message, so a script
+/// sent as one message reads the message's start in every statement, while
+/// SQL Server's SYSDATETIME() and Db2's CURRENT TIMESTAMP are each
+/// statement's own (#510). With one statement per message they are the same,
+/// so the pair is not proven rather than different.
+#[test]
+fn script_clock_is_not_proven() {
+    let ts = "CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, w datetime2(6) NOT NULL);\nGO\n";
+    let pg = "CREATE TABLE t (id integer NOT NULL PRIMARY KEY, w timestamp(6) NOT NULL);\n";
+    for (a, b) in [
+        (
+            "INSERT INTO dbo.t (id, w) VALUES (1, sysdatetime());",
+            "INSERT INTO t (id, w) VALUES (1, statement_timestamp());",
+        ),
+        (
+            "INSERT INTO dbo.t (id, w) VALUES (1, sysdatetime()), (2, sysdatetime());",
+            "INSERT INTO t (id, w) VALUES (1, statement_timestamp()), (2, statement_timestamp());",
+        ),
+        (
+            "UPDATE dbo.t SET w = SYSDATETIME() WHERE id = 1;",
+            "UPDATE t SET w = statement_timestamp() WHERE id = 1;",
+        ),
+        // Reordered operands still pair up: the clock is the only mismatch.
+        (
+            "DELETE FROM dbo.t WHERE w < SYSDATETIME() AND id < 9;",
+            "DELETE FROM t WHERE id < 9 AND w < statement_timestamp();",
+        ),
+        (
+            "SELECT id FROM dbo.t WHERE w > SYSDATETIME();",
+            "SELECT id FROM t WHERE w > statement_timestamp();",
+        ),
+    ] {
+        let r = run(&format!("{ts}{a}"), T, &format!("{pg}{b}"), P, false);
+        assert_eq!(r.verdict(), Verdict::Unknown, "{a}: {:?}", r.findings);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.witness.contains("start of the client message")),
+            "{a}: {:?}",
+            r.findings
+        );
+        // The same PostgreSQL script reads the same clock on both sides.
+        let r = run(&format!("{pg}{b}"), P, &format!("{pg}{b}"), P, false);
+        assert_eq!(r.verdict(), Verdict::Equal, "{b}: {:?}", r.findings);
+    }
+
+    // Db2 for i's clock is per statement too.
+    let r = run(
+        "UPDATE t SET w = CURRENT TIMESTAMP WHERE id = 1;",
+        D,
+        "UPDATE t SET w = statement_timestamp() WHERE id = 1;",
+        P,
+        false,
+    );
+    assert!(not_equal(&r), "{:?}", r.findings);
+
+    // A difference stays a difference: the datetime clock is coarser than
+    // statement_timestamp() however the script is sent.
+    let r = run(
+        &format!("{ts}UPDATE dbo.t SET w = GETDATE() WHERE id = 1;"),
+        T,
+        &format!("{pg}UPDATE t SET w = statement_timestamp() WHERE id = 1;"),
+        P,
+        false,
+    );
+    assert_eq!(r.verdict(), Verdict::Different, "{:?}", r.findings);
+
+    // T-SQL against T-SQL is unchanged.
+    let a = format!("{ts}UPDATE dbo.t SET w = CAST(SYSDATETIME() AS datetime2(6)) WHERE id = 1;");
+    let b = format!("{ts}UPDATE dbo.t SET w = SYSDATETIME() WHERE id = 1;");
+    let r = run(&a, T, &b, T, false);
+    assert_eq!(
+        r.verdict(),
+        Verdict::EqualUnderAssumptions,
+        "{:?}",
+        r.findings
+    );
+    assert!(assumption_ids(&r).contains(&"ASM-CLOCK-FRACTION-6"));
+}
+
 /// A column default `statement_timestamp()` is the CALL's start when a
 /// PostgreSQL routine inserts the row, SQL Server's SYSDATETIME() default is
 /// the INSERT's: the pair is not proven, alone or with the procedure.

@@ -370,6 +370,13 @@ struct Binding {
     unique: Option<Vec<String>>,
 }
 
+/// The `time` kind of PostgreSQL's `statement_timestamp()` outside a
+/// routine: the start of the client message. It never equals another
+/// dialect's per-statement clock (`stmt`), and [`super::compare`] leaves that
+/// pair unexplained. The `!` sorts it where `stmt` sorts, so sorted operands
+/// pair up the same way on both sides.
+pub(crate) const MESSAGE_CLOCK: &str = "stmt!msg";
+
 #[derive(Clone)]
 pub struct Canon<'a> {
     pub d: Dialect,
@@ -2368,7 +2375,7 @@ impl<'a> Canon<'a> {
         // clock has 6 digits, so the cast changes nothing; SYSDATETIME()'s
         // 7th digit is dropped (ASM-CLOCK-FRACTION-6). Not for datetime
         // (1/300 s ticks) or fewer than 6 digits, which round differently.
-        if v.0 == n("time", vec![a("stmt")])
+        if (v.0 == n("time", vec![a("stmt")]) || v.0 == n("time", vec![a(MESSAGE_CLOCK)]))
             && dst.fam == Fam::Timestamp
             && dst.scale.is_none()
             && dst.len == Some(6)
@@ -3574,7 +3581,10 @@ impl<'a> Canon<'a> {
             (Dialect::Postgres, "statement_timestamp", 0) if self.kind != UnitKind::Script => {
                 self.time("call")
             }
-            (Dialect::Postgres, "statement_timestamp", 0) => self.time("stmt"),
+            // A script may be sent as one message of several statements, so
+            // there too it is not the statement's own time. With one statement
+            // per message it is, so the pair is not proven, not different.
+            (Dialect::Postgres, "statement_timestamp", 0) => self.time(MESSAGE_CLOCK),
             (Dialect::Postgres, "now" | "transaction_timestamp", 0) => self.time("txn"),
             (Dialect::Postgres, "clock_timestamp", 0) => self.time("clock"),
             (Dialect::Db2i, "now", 0) => self.time("stmt"),

@@ -1,7 +1,7 @@
 //! Comparison of canonical terms: equal (possibly under assumptions), a
 //! difference with a concrete witness, or unexplained (unknown).
 
-use super::canon::asm;
+use super::canon::{asm, MESSAGE_CLOCK};
 use sqldiff_syntax::Dialect;
 
 use super::term::Term;
@@ -388,9 +388,12 @@ pub fn explain(
                 ),
             ))
         }
+        // One statement per message makes the two clocks the same: not
+        // proven, never a difference (see `describe_unknown`).
+        ("time", 0) if message_vs_statement_clock(x?, y?) => None,
         ("time", 0) => {
             let desc = |s: &str| match s {
-                "stmt" => "the statement's start time",
+                "stmt" | MESSAGE_CLOCK => "the statement's start time",
                 "txn" => "the transaction's start time",
                 "clock" => "the current clock time, which changes while the statement runs",
                 "stmt-datetime" => "the statement time in datetime precision (1/300 s)",
@@ -424,6 +427,14 @@ pub fn explain(
             .or_else(|| explain_terms(&m.b, &m.a, side_b, side_a)),
     }
 }
+
+/// PostgreSQL's `statement_timestamp()` in a script against a per-statement
+/// clock ([`MESSAGE_CLOCK`] against `stmt`).
+fn message_vs_statement_clock(x: &str, y: &str) -> bool {
+    matches!((x, y), (MESSAGE_CLOCK, "stmt") | ("stmt", MESSAGE_CLOCK))
+}
+
+pub(super) const SCRIPT_CLOCK: &str = "statement_timestamp() in a script is the start of the client message, not of the statement: the two are the same only if each statement is sent as its own message";
 
 /// Why an unexplained mismatch could not be decided, when there is a
 /// specific reason; otherwise None.
@@ -459,6 +470,7 @@ pub fn describe_unknown(m: &Mismatch, side_a: &str, side_b: &str) -> Option<Stri
     }
     let (x, y) = (m.a.atom()?, m.b.atom()?);
     match (parent.head(), m.index) {
+        ("time", 0) if message_vs_statement_clock(x, y) => Some(SCRIPT_CLOCK.to_string()),
         ("ord", 2) => Some(format!(
             "whether {} can be NULL is unknown (no catalog facts); NULLs sort {} on {side_a} and {} on {side_b}",
             render(parent.kid(0)?),

@@ -1698,10 +1698,15 @@ enum Same {
 /// default reads the INSERT's): which of the two a default means depends on
 /// the statements that fill it, so it is never shown equal.
 /// An equal verdict for defaults one of which reads `statement_timestamp()`
-/// becomes "not proven"; a difference or an unknown stays as it is.
+/// becomes "not proven", and so does the script reading of that clock
+/// ([`compare::SCRIPT_CLOCK`]; a default is lowered as a script's), which
+/// gets the default's reason. A difference or another unknown stays as it is.
 fn clock_default_not_proven(v: Same, clock: bool) -> Same {
     match v {
         Same::Yes(_) if clock => Same::Unknown(STATEMENT_CLOCK_DEFAULT.to_string()),
+        Same::Unknown(r) if clock && r == compare::SCRIPT_CLOCK => {
+            Same::Unknown(STATEMENT_CLOCK_DEFAULT.to_string())
+        }
         v => v,
     }
 }
