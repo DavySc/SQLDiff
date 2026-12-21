@@ -5237,9 +5237,21 @@ impl<'a> Canon<'a> {
                 .column(col)?
                 .target;
         }
-        match ty?.fam {
+        let ty = ty?;
+        match ty.fam {
             Fam::Date => Target::of("DATE", &[], self.d),
             Fam::Bool => Target::of("BOOLEAN", &[], self.d),
+            // A variable or parameter keeps its declared type (an
+            // expression's may be another: DATEADD of a string is a
+            // datetime), which `Ty` holds as a column's does: T-SQL datetime
+            // and smalldatetime by their ticks, the others by their digits.
+            Fam::Timestamp if t.is("sym") => match (self.d, ty.scale, ty.len) {
+                (Dialect::Tsql, Some(300), _) => Target::of("DATETIME", &[], self.d),
+                (Dialect::Tsql, Some(60), _) => Target::of("SMALLDATETIME", &[], self.d),
+                (Dialect::Tsql, None, Some(p)) => Target::of("DATETIME2", &[p], self.d),
+                (Dialect::Postgres, None, Some(p)) => Target::of("TIMESTAMP", &[p], self.d),
+                _ => None,
+            },
             _ => None,
         }
     }
