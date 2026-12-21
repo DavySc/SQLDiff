@@ -18,6 +18,10 @@
 //! work that run keeps, `txn.caller-continuation` and
 //! `concurrency.split-statement`. [`what_if`] answers one scenario on demand,
 //! and [`Env`] re-runs the analysis under flipped scenario assumptions.
+//!
+//! A converted routine raises where the converter refused a statement, so
+//! side B stops there. A divergence that only paths stopped at such a
+//! placeholder show is not proven, never different (see `Collector::emit`).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1764,6 +1768,13 @@ struct Collector<'x, 'a> {
     splits: Vec<Split>,
     out: Behaviour,
     seen: HashSet<(String, String)>,
+    /// Side B's placeholders for statements the converter refused (T-SQL
+    /// against PostgreSQL only): node and the source line it names.
+    stops: BTreeMap<NodeId, usize>,
+    /// The divergences of `seen` that would be different but for such a
+    /// placeholder, with the index of their finding: a later scenario that
+    /// shows one without a placeholder replaces it.
+    capped: HashMap<(String, String), usize>,
     /// Index in `out.findings` of the routine-wide finding of each rule.
     contract_at: HashMap<&'static str, usize>,
     /// Each side's fault-free runs, one per environment (the analysed one
@@ -1920,6 +1931,7 @@ impl<'x, 'a> Collector<'x, 'a> {
         }
         let keys = KeyUniverse::of(&[&sa.cfg, &sb.cfg]);
         let al = Align::new(&keys, &sa, &sb);
+        let stops = placeholders(&sa, &sb);
         let unit_cap = env
             .work_caps
             .map_or_else(|| unit_work_cap(statements_of(&sa, &sb)), |c| c.0);
@@ -1930,6 +1942,8 @@ impl<'x, 'a> Collector<'x, 'a> {
             splits: Vec::new(),
             out: Behaviour::default(),
             seen: HashSet::new(),
+            stops,
+            capped: HashMap::new(),
             contract_at: HashMap::new(),
             xa: RefCell::new(Vec::new()),
             xb: RefCell::new(Vec::new()),
@@ -2242,6 +2256,47 @@ impl<'x, 'a> Collector<'x, 'a> {
         out
     }
 
+    /// The first placeholder `o` (of side B) ran, with its source line.
+    fn stop(&self, o: &Outcome) -> Option<(NodeId, usize)> {
+        if self.stops.is_empty() {
+            return None;
+        }
+        o.trace
+            .iter()
+            .find_map(|n| self.stops.get(n).map(|&line| (*n, line)))
+    }
+
+    /// Whether a divergence was observed before side B reached its
+    /// placeholder, so that the placeholder cannot be its cause: a
+    /// temporary table that both sides read, in different states, at a
+    /// statement B ran first.
+    fn seen_before_stop(
+        &self,
+        d: &Div,
+        (stop, _): (NodeId, usize),
+        ob: &Outcome,
+        ra: &Reads,
+        rb: &Reads,
+    ) -> bool {
+        if d.rule != "txn.temp-state" {
+            return false;
+        }
+        let before: Vec<NodeId> = ob
+            .trace
+            .iter()
+            .copied()
+            .take_while(|&n| n != stop)
+            .collect();
+        ra.symmetric_difference(rb)
+            .filter(|(k, _, _)| *k == d.anchor)
+            .any(|(k, t, _)| {
+                ra.iter().any(|(x, y, _)| x == k && y == t)
+                    && ob.temp_reads.iter().any(|(n, y, _)| {
+                        y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
+                    })
+            })
+    }
+
     fn read_pairing(&self, a: (&[Outcome], &[Reads]), b: (&[Outcome], &[Reads])) -> ReadPairing {
         let spelled = self
             .spelled
@@ -2285,7 +2340,12 @@ impl<'x, 'a> Collector<'x, 'a> {
         let rb: Vec<Reads> = pb.iter().map(|o| reads(&self.sb, o)).collect();
         // Made at the first read only one side of a pair makes.
         let pairing = OnceCell::new();
-        let mut found: Vec<(Div, &Outcome, &Outcome, usize)> = Vec::new();
+        // Once per outcome of B, not once per pair.
+        let stops: Vec<Option<(NodeId, usize)>> = pb.iter().map(|o| self.stop(o)).collect();
+        // Each divergence with the outcomes its finding shows, the number of
+        // pairs that show it, and the placeholder's source line while only
+        // pairs stopped at one do.
+        let mut found: Vec<(Div, &Outcome, &Outcome, usize, Option<usize>)> = Vec::new();
         let mut compared = 0;
         for &(i, j) in &ps {
             if !self.spend() {
@@ -2293,14 +2353,18 @@ impl<'x, 'a> Collector<'x, 'a> {
             }
             compared += 1;
             let (oa, ob) = (&pa[i], &pb[j]);
+            let stop = stops[j];
             // Each divergence counts once per outcome pair.
             let mut here: Vec<(&str, String)> = Vec::new();
             // Text only for divergences that may still be emitted.
             let need = |rule: &str, anchor: &str| {
-                !found
-                    .iter()
-                    .any(|x| x.0.rule == rule && x.0.anchor == anchor)
-                    && !self.seen.contains(&(rule.to_string(), anchor.to_string()))
+                let held = found.iter().any(|x| {
+                    x.0.rule == rule && x.0.anchor == anchor && (x.4.is_none() || stop.is_some())
+                });
+                let key = (rule.to_string(), anchor.to_string());
+                !held
+                    && (!self.seen.contains(&key)
+                        || (stop.is_none() && self.capped.contains_key(&key)))
             };
             let (a, b) = ((oa, &ra[i]), (ob, &rb[j]));
             let spurious = |k: &str, t: &str| {
@@ -2324,17 +2388,23 @@ impl<'x, 'a> Collector<'x, 'a> {
                     continue;
                 }
                 here.push((d.rule, d.anchor.clone()));
+                let stopped = stop
+                    .filter(|&at| !self.seen_before_stop(&d, at, ob, &ra[i], &rb[j]))
+                    .map(|(_, line)| line);
                 if let Some(x) = found
                     .iter_mut()
                     .find(|x| x.0.rule == d.rule && x.0.anchor == d.anchor)
                 {
                     x.3 += 1;
+                    if x.4.is_some() && stopped.is_none() {
+                        (x.0, x.1, x.2, x.4) = (d, oa, ob, None);
+                    }
                 } else {
-                    found.push((d, oa, ob, 1));
+                    found.push((d, oa, ob, 1, stopped));
                 }
             }
         }
-        for (d, oa, ob, hits) in found {
+        for (d, oa, ob, hits, stopped) in found {
             self.emit(
                 &sc,
                 d,
@@ -2343,11 +2413,24 @@ impl<'x, 'a> Collector<'x, 'a> {
                 // Pairs left out may disagree: all agreeing is not known.
                 compared == combos && (exact || hits == combos),
                 Some((&scen_a, &scen_b)),
+                stopped,
             );
         }
         (pa, pb)
     }
 
+    /// Adds the finding for divergence `d`, shown by outcomes `oa` and `ob`,
+    /// once per (rule, anchor).
+    ///
+    /// It is different only when every pair that could be one input shows it
+    /// (`all_agree`), nothing on the two paths is inexact or rests on an
+    /// untested fact, and some pair that shows it is not merely one where side
+    /// B stopped at a placeholder for a statement the converter refused
+    /// (`stopped`): what B would have done past it is not known, so that
+    /// divergence is capped at unknown, and a later scenario that shows it
+    /// without a placeholder replaces the finding. The cap lowers different
+    /// to unknown and nothing else.
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
         sc: &Kind,
@@ -2356,9 +2439,13 @@ impl<'x, 'a> Collector<'x, 'a> {
         ob: &Outcome,
         all_agree: bool,
         scens: Option<(&Scenario, &Scenario)>,
+        // Set when only pairs whose side B stopped at a placeholder show the
+        // divergence: the source line the placeholder names.
+        stopped: Option<usize>,
     ) {
         let key = (d.rule.to_string(), d.anchor.clone());
-        if self.seen.contains(&key) {
+        let capped_at = self.capped.get(&key).copied();
+        if self.seen.contains(&key) && (capped_at.is_none() || stopped.is_some()) {
             return;
         }
         let imprecise = !oa.imprecise.is_empty() || !ob.imprecise.is_empty();
@@ -2375,11 +2462,22 @@ impl<'x, 'a> Collector<'x, 'a> {
             Verdict::Unknown
         } else if matches!(sc, Kind::CallerTxn) {
             Verdict::EqualUnderAssumptions
-        } else if all_agree {
+        } else if all_agree && stopped.is_none() {
             Verdict::Different
         } else {
             Verdict::Unknown
         };
+        // Only the placeholder keeps this one from being different.
+        let capped = stopped.is_some()
+            && all_agree
+            && !imprecise
+            && !durability_unknown
+            && untested.is_empty()
+            && !matches!(sc, Kind::CallerTxn);
+        // A capped finding gives way only to a different one.
+        if capped_at.is_some() && verdict != Verdict::Different {
+            return;
+        }
         // The error contract and the caller's continuation are properties of
         // the routine as a whole: one finding each, the most certain one, so
         // an imprecise path cannot hide a proven difference.
@@ -2389,9 +2487,10 @@ impl<'x, 'a> Collector<'x, 'a> {
                 at => at.copied(),
             }
         } else {
-            None
+            capped_at
         };
-        self.seen.insert(key);
+        self.capped.remove(&key);
+        self.seen.insert(key.clone());
         let mut ids: Vec<String> = d.assumptions.clone();
         for x in oa.assumptions.iter().chain(&ob.assumptions) {
             if !ids.contains(x) {
@@ -2436,6 +2535,9 @@ impl<'x, 'a> Collector<'x, 'a> {
         }
         if !all_agree {
             caveats.push("the outcome depends on which branch runs".into());
+        }
+        if let Some(line) = stopped.filter(|_| !matches!(sc, Kind::CallerTxn)) {
+            caveats.push(placeholder_caveat(line));
         }
         for u in &untested {
             caveats.push(format!(
@@ -2515,6 +2617,10 @@ impl<'x, 'a> Collector<'x, 'a> {
             b: lb.as_ref().map(|n| self.sb.a.node_location(n)),
             assumptions: ids,
         };
+        if capped {
+            self.capped
+                .insert(key, replace.unwrap_or(self.out.findings.len()));
+        }
         match replace {
             Some(i) => {
                 let old = std::mem::replace(&mut self.out.findings[i], f);
@@ -2674,7 +2780,7 @@ impl<'x, 'a> Collector<'x, 'a> {
             }
             d.assumptions = vec!["ASM-CONCURRENT-WRITERS".into(), "ASM-READ-COMMITTED".into()];
             let o = Outcome::empty();
-            self.emit(&Kind::Baseline, d, &o, &o, true, None);
+            self.emit(&Kind::Baseline, d, &o, &o, true, None, None);
         }
     }
 }
@@ -2711,6 +2817,27 @@ impl SideIr<'_, '_> {
         v.sort_by_key(|i| self.syntax(*i).map(|s| s.text_range().start()));
         v
     }
+}
+
+/// The placeholders of side B for statements the converter refused (see
+/// `equiv::placeholder_line`), when T-SQL is compared against PostgreSQL.
+fn placeholders(a: &SideIr, b: &SideIr) -> BTreeMap<NodeId, usize> {
+    if (a.a.dialect(), b.a.dialect()) != (Dialect::Tsql, Dialect::Postgres) {
+        return BTreeMap::new();
+    }
+    (0..b.cfg.nodes.len())
+        .filter(|&i| b.cfg.node(i).stmt().is_some())
+        .filter_map(|i| Some((i, crate::equiv::placeholder_line(b.syntax(i)?)?)))
+        .collect()
+}
+
+/// Why a divergence after a placeholder is not proven. `line` is the number
+/// the placeholder's own text names (a line of the source the converter
+/// read), part of the routine's text and not a position that moves with it.
+fn placeholder_caveat(line: usize) -> String {
+    format!(
+        "side B stopped at its placeholder for the statement at source line {line}, which was not converted, so what it would have done after it is not known"
+    )
 }
 
 /// MERGE statements on side `m` whose branch the other side `p` runs as a
@@ -5483,7 +5610,7 @@ mod line_guard_tests {
             if text.contains("line {")
                 && !matches!(
                     func.as_str(),
-                    "what_if" | "stmt_phrase" | "line" | "side_outcome"
+                    "what_if" | "stmt_phrase" | "line" | "side_outcome" | "placeholder_caveat"
                 )
             {
                 bad.push(format!(

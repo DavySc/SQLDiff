@@ -667,3 +667,146 @@ $$;
         r.findings
     );
 }
+
+/// A routine whose PostgreSQL side raises `raise` in place of its sixth
+/// line, ahead of a read and a write every path of the source makes.
+fn after_a_raise(raise: &str) -> Report {
+    let tsql = "CREATE PROCEDURE dbo.p @x int
+AS
+BEGIN
+  SET XACT_ABORT ON;
+  DECLARE @T TABLE (a int, b int);
+  DECLARE @v nvarchar(20) = CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(20));
+  INSERT INTO @T VALUES (1, 2);
+  INSERT INTO dbo.u (a) SELECT a FROM @T;
+  IF @x = 1
+  BEGIN
+    DELETE FROM dbo.w;
+  END
+END
+";
+    let pg = format!(
+        "CREATE OR REPLACE PROCEDURE p(p_x integer)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_v varchar(20);
+BEGIN
+  DROP TABLE IF EXISTS pg_temp.tv__dbo__p__t;
+  CREATE TEMP TABLE pg_temp.tv__dbo__p__t (a integer, b integer);
+  {raise}
+  INSERT INTO pg_temp.tv__dbo__p__t VALUES (1, 2);
+  COMMIT;
+  INSERT INTO u (a) SELECT a FROM pg_temp.tv__dbo__p__t;
+  COMMIT;
+  IF p_x = 1 THEN
+    DELETE FROM w;
+    COMMIT;
+  END IF;
+END;
+$$;
+"
+    );
+    tsql_against_pg(tsql, &pg)
+}
+
+/// The findings a behaviour scenario makes, but for those the caller's own
+/// transaction alone decides.
+fn behaviour(r: &Report) -> Vec<&sqldiff_core::Finding> {
+    r.findings
+        .iter()
+        .filter(|f| {
+            (f.rule.starts_with("txn.") || f.rule.starts_with("error."))
+                && f.verdict != Verdict::EqualUnderAssumptions
+        })
+        .collect()
+}
+
+/// Issue #492: every path of the source differs from side B's one path only
+/// because B stopped at the converter's placeholder.
+#[test]
+fn a_divergence_after_an_unconverted_statement_is_not_proven() {
+    let r =
+        after_a_raise("RAISE EXCEPTION 'sqldiff: statement at source line 6 was not converted';");
+    let found = behaviour(&r);
+    assert!(!found.is_empty(), "{:#?}", r.findings);
+    for f in &found {
+        assert_eq!(f.verdict, Verdict::Unknown, "{}: {}", f.rule, f.witness);
+        assert!(
+            f.witness
+                .contains("placeholder for the statement at source line 6"),
+            "{}",
+            f.witness
+        );
+    }
+    assert!(found.iter().any(|f| f.rule == "txn.temp-state"));
+}
+
+/// The same routine with an error of its own is a real difference.
+#[test]
+fn a_divergence_after_the_routines_own_error_stays_different() {
+    let r = after_a_raise("RAISE EXCEPTION 'no product version';");
+    assert!(
+        behaviour(&r)
+            .iter()
+            .any(|f| f.rule == "txn.temp-state" && f.verdict == Verdict::Different),
+        "{:#?}",
+        r.findings
+    );
+}
+
+/// A placeholder on one path does not cap what another path shows: the
+/// temporary table is emptied by the rollback on both.
+#[test]
+fn a_placeholder_elsewhere_or_later_leaves_a_divergence_different() {
+    let tsql = |branch: &str| {
+        format!(
+            "CREATE PROCEDURE dbo.p @x int
+AS
+BEGIN
+  DECLARE @t TABLE (Pos int);
+  BEGIN TRANSACTION;
+  INSERT INTO @t (Pos) VALUES (1);
+  ROLLBACK TRANSACTION;
+{branch}
+END
+"
+        )
+    };
+    let pg = |branch: &str| {
+        format!(
+            "CREATE PROCEDURE p(p_x integer)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  CREATE TEMP TABLE tv__dbo__p__t (Pos integer);
+  INSERT INTO pg_temp.tv__dbo__p__t (Pos) VALUES (1);
+  ROLLBACK;
+{branch}
+END;
+$$;
+"
+        )
+    };
+    let refused = "RAISE EXCEPTION 'sqldiff: statement at source line 9 was not converted';";
+    let different = |a: &str, b: &str| {
+        let r = tsql_against_pg(&tsql(a), &pg(b));
+        assert!(
+            temp_state(&r)
+                .iter()
+                .any(|f| f.verdict == Verdict::Different),
+            "{:#?}",
+            r.findings
+        );
+    };
+    // On another path.
+    different(
+        &format!("  IF @x = 1\n  BEGIN\n    EXEC sys.sp_x;\n  END\n  ELSE\n  BEGIN\n    {A_READ};\n  END"),
+        &format!("  IF p_x = 1 THEN\n    {refused}\n  ELSE\n    {B_READ}\n  END IF;"),
+    );
+    // After the read that shows it.
+    different(
+        &format!("  {A_READ};\n  EXEC sys.sp_x;"),
+        &format!("  {B_READ}\n  {refused}"),
+    );
+}

@@ -1246,23 +1246,30 @@ fn refused_lines(p: &Analyzed) -> Vec<usize> {
     p.root
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::STATEMENT)
-        .filter_map(|n| {
-            let ts = ast::tokens(&n);
-            let ts: Vec<&ast::Tok> = ts.iter().filter(|t| t.text != ";").collect();
-            let [r, e, m] = ts.as_slice() else {
-                return None;
-            };
-            if r.up != "RAISE" || e.up != "EXCEPTION" || m.kind != ast::K::Str {
-                return None;
-            }
-            ast::string_value(&m.text)
-                .ok()?
-                .strip_prefix("sqldiff: statement at source line ")?
-                .strip_suffix(" was not converted")?
-                .parse()
-                .ok()
-        })
+        .filter_map(|n| placeholder_line(&n))
         .collect()
+}
+
+/// The source line a statement names, when it is the PL/pgSQL statement the
+/// converter writes in place of one it refuses: exactly `RAISE EXCEPTION
+/// 'sqldiff: statement at source line N was not converted'`, with no other
+/// argument or option. A hand-written statement with the same text reads the
+/// same, so a caller may only use this to claim less.
+pub fn placeholder_line(n: &SyntaxNode) -> Option<usize> {
+    let ts = ast::tokens(n);
+    let ts: Vec<&ast::Tok> = ts.iter().filter(|t| t.text != ";").collect();
+    let [r, e, m] = ts.as_slice() else {
+        return None;
+    };
+    if r.up != "RAISE" || e.up != "EXCEPTION" || m.kind != ast::K::Str {
+        return None;
+    }
+    ast::string_value(&m.text)
+        .ok()?
+        .strip_prefix("sqldiff: statement at source line ")?
+        .strip_suffix(" was not converted")?
+        .parse()
+        .ok()
 }
 
 /// Compares dynamic SQL (`dynamic.rs`): T-SQL `EXEC (…)` / `sp_executesql`
