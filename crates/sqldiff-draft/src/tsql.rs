@@ -5269,6 +5269,12 @@ impl<'a> Cx<'a> {
                     } else {
                         op.s[..1].to_string()
                     };
+                    // `SET @v -= a + b` is `@v - (a + b)`.
+                    let rhs = if has_top_level_operator(&ts[value..]) {
+                        format!("({rhs})")
+                    } else {
+                        rhs
+                    };
                     let whole = format!("{target} {o} {rhs}");
                     let whole = if compound_trunc {
                         format!("trunc({whole})")
@@ -14402,6 +14408,35 @@ fn dollar_tag(texts: &[&str]) -> String {
         })
         .find(|t| !texts.iter().any(|x| x.contains(t.as_str())))
         .unwrap_or_default()
+}
+
+/// Whether an expression has an operator outside every parenthesis and
+/// CASE … END: it then needs parentheses to stay one operand (`@v -= a + b`
+/// is `@v - (a + b)`). A lone value, call, CASE or parenthesized expression
+/// does not.
+fn has_top_level_operator(ts: &[T]) -> bool {
+    let mut depth = 0usize;
+    for &j in &sig(ts) {
+        let t = &ts[j];
+        match t.k {
+            L_PAREN => depth += 1,
+            R_PAREN => depth = depth.saturating_sub(1),
+            IDENT if t.is("CASE") => depth += 1,
+            IDENT if t.is("END") => depth = depth.saturating_sub(1),
+            OP if depth == 0 => return true,
+            IDENT
+                if depth == 0
+                    && matches!(
+                        t.up().as_str(),
+                        "AND" | "OR" | "NOT" | "IS" | "LIKE" | "IN" | "BETWEEN" | "COLLATE" | "AT"
+                    ) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

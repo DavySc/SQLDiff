@@ -817,3 +817,38 @@ fn an_alias_type_from_another_file_is_not_guessed() {
         u.notes
     );
 }
+
+/// `SET @v -= a + b` is `@v - (a + b)`: the right side of a compound
+/// assignment stays one operand. Written without the parentheses the
+/// subtraction, product or quotient takes only its first term, and a string
+/// built in another grouping is not the statement the engine compares.
+#[test]
+fn a_compound_assignment_keeps_its_right_side_together() {
+    let src = "CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, v int NULL, w nvarchar(20) NULL);\nGO\nCREATE PROCEDURE dbo.p @id int\nAS\nBEGIN\n  SET XACT_ABORT ON;\n  DECLARE @n int = 3;\n  DECLARE @s nvarchar(max) = N'a';\n  SET @n -= @id + 1;\n  SET @n *= @id - 1;\n  SET @n /= -2;\n  SET @n += (@id + 1);\n  SET @n += ABS(@id - 1);\n  SET @n -= CASE WHEN @id = 1 THEN 2 - 1 ELSE 0 END;\n  SET @n += 1;\n  SET @s += N'x' + CASE WHEN @n = 1 THEN N'one' ELSE N'two' END;\n  SET @s += N'y';\n  UPDATE dbo.t SET v = @n, w = LEFT(@s, 20) WHERE id = @id;\nEND;\nGO\n";
+    let c = pg(src);
+    for want in [
+        "v_n := v_n - (p_id + 1);",
+        "v_n := v_n * (p_id - 1);",
+        "v_n := v_n / (-2);",
+        "v_n := v_n + (p_id + 1);",
+        "v_n := v_n + ABS(p_id - 1);",
+        "v_n := v_n - CASE WHEN p_id = 1 THEN 2 - 1 ELSE 0 END;",
+        "v_n := v_n + 1;",
+        "v_s := v_s || ('x' || CASE WHEN v_n = 1 THEN 'one' ELSE 'two' END);",
+        "v_s := v_s || 'y';",
+    ] {
+        assert!(c.output.contains(want), "missing {want}\n{}", c.output);
+    }
+    // Each is the statement the engine compares, and it finds them equal.
+    for needle in ["SET @n -= @id + 1", "SET @n *= @id - 1", "SET @s += N'x'"] {
+        let u = unit(&c, src, needle);
+        assert!(
+            matches!(u.status, Status::Converted | Status::Assumptions),
+            "{needle}: {:?} {:?}",
+            u.status,
+            u.notes
+        );
+    }
+    let d = db2(src).output;
+    assert!(d.contains("SET v_n = v_n - (p_id + 1);"), "{d}");
+}
