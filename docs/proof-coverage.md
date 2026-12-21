@@ -12,11 +12,11 @@ A lemma backs a rule, not a unit: a unit is confirmed only when the checker acce
 
 | Kind | Rules | Lemma | Axiom | Engine |
 |---|---|---|---|---|
-| `converter` | 202 | 35 (17%) | 6 (3%) | 161 (80%) |
+| `converter` | 203 | 35 (17%) | 6 (3%) | 162 (80%) |
 | `translate` | 15 | 3 (20%) | 1 (7%) | 11 (73%) |
 | `idiom` | 10 | 0 (0%) | 1 (10%) | 9 (90%) |
 | `lint` | 4 | 0 (0%) | 0 (0%) | 4 (100%) |
-| **All** | 231 | 38 (16%) | 8 (3%) | 185 (80%) |
+| **All** | 232 | 38 (16%) | 8 (3%) | 186 (80%) |
 
 A family (`tsql.func.*`) counts as one rule; the members registered on their own count on their own.
 
@@ -209,6 +209,7 @@ A family (`tsql.func.*`) counts as one rule; the members registered on their own
 | `tsql.table.add-default` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |
 | `tsql.table.alias-not-null` | `converter` | engine | A column of an alias type that spells no nullability gets the type's NOT NULL; not compared by the engine yet | `sqldiff-draft/src/tsql.rs` |
 | `tsql.table.check-constraint` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |
+| `tsql.table.collate-database-default` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |
 | `tsql.table.column-default` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |
 | `tsql.table.column-option-dropped` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |
 | `tsql.table.columnstore` | `converter` | engine |  | `sqldiff-draft/src/tsql.rs` |

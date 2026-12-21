@@ -530,3 +530,61 @@ END
     assert_eq!(c.counts.not_converted, 1, "{}", c.output);
     assert!(!c.output.contains("to_char("), "{}", c.output);
 }
+
+/// `COLLATE DATABASE_DEFAULT` names no collation of its own: it is dropped,
+/// and the table is compared with its conversion.
+#[test]
+fn collate_database_default_is_dropped() {
+    let src = "CREATE PROCEDURE dbo.p AS
+BEGIN
+    SET XACT_ABORT ON;
+    CREATE TABLE #t (a nvarchar(max) COLLATE DATABASE_DEFAULT, b int);
+    DROP TABLE #t;
+END
+GO
+CREATE TABLE dbo.u (a varchar(10) COLLATE database_default NOT NULL, b int NULL);
+";
+    let c = convert(src, Dialect::Tsql, Dialect::Postgres).unwrap();
+    assert!(!c.output.contains("COLLATE"), "{}", c.output);
+    assert!(
+        !c.output.to_ascii_uppercase().contains("DATABASE_DEFAULT"),
+        "{}",
+        c.output
+    );
+    for line in [4, 8] {
+        let u = c.units.iter().find(|u| u.src.line == line).unwrap();
+        assert_eq!(u.checked, Status::Converted, "{:?}\n{}", u.notes, c.output);
+        assert!(
+            u.trace
+                .iter()
+                .any(|s| s.rule == "tsql.table.collate-database-default"),
+            "{:?}",
+            u.trace
+        );
+    }
+    // Any other name is a collation to choose, also a bracketed one.
+    for name in [
+        "Latin1_General_CI_AS",
+        "[DATABASE_DEFAULT]",
+        "DATABASE_DEFAULT_X",
+    ] {
+        let c = convert(
+            &format!("CREATE TABLE dbo.u (a varchar(10) COLLATE {name} NULL);\n"),
+            Dialect::Tsql,
+            Dialect::Postgres,
+        )
+        .unwrap();
+        assert!(
+            c.output.contains("-- [not converted] column COLLATE"),
+            "{name}: {}",
+            c.output
+        );
+    }
+    // Db2 for i compares by the program's sort sequence: still refused.
+    let c = convert(src, Dialect::Tsql, Dialect::Db2i).unwrap();
+    assert!(
+        c.output.contains("column COLLATE: Db2 for i"),
+        "{}",
+        c.output
+    );
+}

@@ -7723,6 +7723,16 @@ impl<'a> Cx<'a> {
                 continue;
             }
             if t.is("COLLATE") {
+                // DATABASE_DEFAULT names no collation of its own: the column
+                // has the database's default, as every converted PostgreSQL
+                // column without a COLLATE clause has.
+                if let Some(name) =
+                    next_sig(it, j).filter(|&p| !self.db2() && it[p].is("DATABASE_DEFAULT"))
+                {
+                    self.step_ts("tsql.table.collate-database-default", &it[j..=name]);
+                    j = name + 1;
+                    continue;
+                }
                 return no(self.pick(
                     "column COLLATE: choose a PostgreSQL collation (a nondeterministic ICU collation for case-insensitive)",
                     "column COLLATE: Db2 for i compares by the program's sort sequence (SRTSEQ), not per column",

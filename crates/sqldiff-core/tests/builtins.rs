@@ -953,3 +953,56 @@ fn substring_and_nullif() {
         true,
     );
 }
+
+/// The table comparison reads a T-SQL `COLLATE DATABASE_DEFAULT` column as
+/// the plain column, and only that collation name.
+#[test]
+fn collate_database_default_compares_as_the_plain_column() {
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
+    let run = |a: &str| {
+        diff(
+            &Artifact::new(
+                "a.sql",
+                Dialect::Tsql,
+                format!("CREATE TABLE dbo.u (a varchar(10) {a} NOT NULL, b int NULL);"),
+            ),
+            &Artifact::new(
+                "b.sql",
+                Dialect::Postgres,
+                "CREATE TABLE u (a varchar(10) NOT NULL, b integer NULL);",
+            ),
+            &Options::default(),
+        )
+    };
+    let plain = run("");
+    let default = run("COLLATE DATABASE_DEFAULT");
+    let ids = |r: &Report| {
+        r.assumptions
+            .iter()
+            .map(|x| x.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(default.verdict(), plain.verdict());
+    assert_eq!(ids(&default), ids(&plain));
+    assert!(
+        matches!(
+            default.verdict(),
+            Verdict::Equal | Verdict::EqualUnderAssumptions
+        ),
+        "{:?}",
+        default.findings
+    );
+    for other in [
+        "COLLATE Latin1_General_CI_AS",
+        "COLLATE Latin1_General_BIN2",
+        "COLLATE [DATABASE_DEFAULT]",
+    ] {
+        assert!(
+            !matches!(
+                run(other).verdict(),
+                Verdict::Equal | Verdict::EqualUnderAssumptions
+            ),
+            "{other}"
+        );
+    }
+}
