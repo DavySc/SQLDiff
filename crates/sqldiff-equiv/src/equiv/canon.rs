@@ -2091,6 +2091,15 @@ impl<'a> Canon<'a> {
                     }
                 }
                 let dst = Ty::from_type(ty, self.d, true);
+                if self.d == Dialect::Postgres
+                    && dst.fam == Fam::Int
+                    && dst.len == Some(32)
+                    && ty.args.is_empty()
+                {
+                    if let Some(t) = self.pg_unit_diff(x)? {
+                        return Ok(t);
+                    }
+                }
                 // A string literal cast to a type whose conversion is modelled
                 // stands for the value it converts to ('12' as int is 12 on
                 // every engine); one that may round, fail or depend on
@@ -3592,7 +3601,29 @@ impl<'a> Canon<'a> {
             (Dialect::Tsql, "datediff", 3) => {
                 let part = args[0].0.clone();
                 let unit = part.kid(0).and_then(Term::atom).unwrap_or("");
-                if part.is("dpart") && matches!(unit, "day" | "dd" | "d") {
+                // Boundaries of an hour or less: proven only of operands whose
+                // type is exactly known (`unit_diff_operand`).
+                let time_unit = match unit {
+                    "hour" | "minute" | "second" => Some(unit),
+                    "millisecond" | "ms" => Some("millisecond"),
+                    _ => None,
+                };
+                let time_unit = match time_unit {
+                    Some(u)
+                        if part.is("dpart")
+                            && args[1..].iter().all(|x| {
+                                x.1.is_some_and(|t| matches!(t.fam, Fam::Date | Fam::Timestamp))
+                            })
+                            && self.unit_diff_operand(&c.args[1], u == "millisecond")?
+                            && self.unit_diff_operand(&c.args[2], u == "millisecond")? =>
+                    {
+                        Some(u)
+                    }
+                    _ => None,
+                };
+                if let Some(u) = time_unit {
+                    unit_diff(u, args[1].0.clone(), args[2].0.clone())
+                } else if part.is("dpart") && matches!(unit, "day" | "dd" | "d") {
                     (
                         n("daydiff", vec![args[1].0.clone(), args[2].0.clone()]),
                         Some(Ty {
@@ -3846,6 +3877,109 @@ impl<'a> Canon<'a> {
             }
             _ => false,
         })
+    }
+
+    /// Whether a T-SQL DATEDIFF operand of hours or less has exactly the
+    /// value the PostgreSQL side compares: a declared column or variable, a
+    /// CAST, two-argument CONVERT or DATEADD of one (or of a literal), or a
+    /// clock read. ISNULL, COALESCE, CASE and everything else may be rounded
+    /// or widened in a way the term does not show. For milliseconds
+    /// (`ticks`) no part of it may be a datetime, whose 1/300 s ticks
+    /// DATEDIFF reads and `CAST(… AS datetime2)` keeps; GETDATE() and
+    /// CURRENT_TIMESTAMP are datetime.
+    fn unit_diff_operand(&mut self, e: &Expr, ticks: bool) -> R<bool> {
+        let exact = |t: Ty| {
+            t.is_string() || t.fam == Fam::Date || t.fam == Fam::Timestamp && t.scale != Some(300)
+        };
+        let target = |ty: &Type| !ticks || exact(Ty::from_type(ty, Dialect::Tsql, true));
+        Ok(match e {
+            Expr::Var(_) | Expr::Name(_) => {
+                self.declared_type(e)? && (!ticks || self.expr(e)?.1.is_some_and(exact))
+            }
+            Expr::Str(_) => true,
+            Expr::Cast(x, ty) => target(ty) && self.unit_diff_operand(x, ticks)?,
+            Expr::Special(s) => !ticks && s == "CURRENT_TIMESTAMP",
+            Expr::Call(c) if c.name.len() == 1 && !c.over => {
+                match (lc(&c.name[0]).as_str(), c.args.len()) {
+                    ("sysdatetime", 0) => true,
+                    ("getdate", 0) => !ticks,
+                    ("convert", 2) => {
+                        convert_target(&c.args[0]).is_some_and(|ty| target(&ty))
+                            && self.unit_diff_operand(&c.args[1], ticks)?
+                    }
+                    ("dateadd", 3) => self.unit_diff_operand(&c.args[2], ticks)?,
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// PostgreSQL's form of DATEDIFF of hours or less, exactly as the
+    /// converter writes it under its `CAST(… AS integer)`: the difference of
+    /// the two values' epoch seconds, each truncated to the unit, over 3600,
+    /// over 60, as it is, or times 1000 (eval/builtins/2026-12-21-datediff).
+    /// The operands of each `CAST(… AS timestamp)` must be a date or a
+    /// timestamp without time zone, which the cast leaves as they are, so the
+    /// term holds them without it. `None` for any other expression.
+    fn pg_unit_diff(&mut self, e: &Expr) -> R<Option<(Term, Option<Ty>)>> {
+        let num = |e: &Expr, v: &str| matches!(e, Expr::Num(n) if n == v);
+        let (diff, unit) = match e {
+            Expr::Bin(o, l, r) if o == "/" && num(r, "3600") => (l.as_ref(), "hour"),
+            Expr::Bin(o, l, r) if o == "/" && num(r, "60") => (l.as_ref(), "minute"),
+            Expr::Bin(o, l, r) if o == "*" && num(r, "1000") => (l.as_ref(), "millisecond"),
+            _ => (e, "second"),
+        };
+        let field = if unit == "millisecond" {
+            "milliseconds"
+        } else {
+            unit
+        };
+        // EXTRACT(EPOCH FROM date_trunc('field', CAST(v AS timestamp))): v.
+        fn at<'e>(e: &'e Expr, field: &str) -> Option<&'e Expr> {
+            let Expr::Extract(f, x) = e else { return None };
+            let Expr::Call(c) = x.as_ref() else {
+                return None;
+            };
+            let plain = f.eq_ignore_ascii_case("EPOCH")
+                && c.name.len() == 1
+                && c.name[0].eq_ignore_ascii_case("date_trunc")
+                && c.args.len() == 2
+                && !c.over
+                && !c.distinct
+                && !c.star
+                && c.order.is_empty()
+                && !c.within_group;
+            match (plain, c.args.first(), c.args.get(1)) {
+                (true, Some(Expr::Str(s)), Some(Expr::Cast(v, ty)))
+                    if s == field
+                        && ty.name.eq_ignore_ascii_case("TIMESTAMP")
+                        && ty.args.is_empty() =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+        let Expr::Bin(o, later, earlier) = diff else {
+            return Ok(None);
+        };
+        let (true, Some(y), Some(x)) = (o == "-", at(later, field), at(earlier, field)) else {
+            return Ok(None);
+        };
+        // Lowered again when this is not the form: a table they read must
+        // keep its occurrence number.
+        let seen = self.seen_tables.clone();
+        let (x, xty) = self.expr(x)?;
+        let (y, yty) = self.expr(y)?;
+        if [xty, yty]
+            .iter()
+            .all(|t| t.is_some_and(|t| matches!(t.fam, Fam::Date | Fam::Timestamp)))
+        {
+            return Ok(Some(unit_diff(unit, x, y)));
+        }
+        self.seen_tables = seen;
+        Ok(None)
     }
 
     /// T-SQL CONVERT(varchar(n) / nvarchar(n), x, style) of a date or
@@ -8447,6 +8581,19 @@ pub fn style_format(ty: StyleTy, style: u32) -> Option<(&'static str, u32)> {
 
 /// DATEPART's part names (and abbreviations) that have a PostgreSQL
 /// counterpart.
+/// DATEDIFF of `unit` (hour, minute, second, millisecond) from `x` to `y`:
+/// the unit boundaries crossed, an int. Not commutative.
+fn unit_diff(unit: &str, x: Term, y: Term) -> (Term, Option<Ty>) {
+    (
+        n("unitdiff", vec![a(unit), x, y]),
+        Some(Ty {
+            fam: Fam::Int,
+            len: Some(32),
+            scale: None,
+        }),
+    )
+}
+
 fn tsql_datepart(p: &str) -> Option<&'static str> {
     Some(match p.to_ascii_lowercase().as_str() {
         "year" | "yy" | "yyyy" => "year",

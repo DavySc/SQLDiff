@@ -10038,6 +10038,9 @@ impl<'a> Cx<'a> {
                     _ => format!("((EXTRACT(YEAR FROM {y}) - EXTRACT(YEAR FROM {x})) * 12 + EXTRACT(MONTH FROM {y}) - EXTRACT(MONTH FROM {x}))::int"),
                 }
             }
+            ("DATEDIFF", 3) if datediff_unit(&self.expr(a[0])).is_some() => {
+                return self.datediff_time(&a)
+            }
             ("DATEDIFF", 3) => {
                 self.note(Status::NotConverted, "tsql.datediff", "DATEDIFF counts boundaries crossed (DATEDIFF(year, '2024-12-31', '2025-01-01') = 1); PostgreSQL subtraction gives elapsed time. Needs a per-unit rewrite.");
                 return None;
@@ -12226,6 +12229,19 @@ fn date_part(p: &str) -> Option<&'static str> {
     })
 }
 
+/// A DATEDIFF part of an hour or less that PostgreSQL converts: the part's
+/// name, `date_trunc`'s field and what scales the difference of the epoch
+/// seconds. Separate from `date_part`, which also serves DATEPART.
+fn datediff_unit(p: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match p.trim().to_ascii_lowercase().as_str() {
+        "hour" | "hh" => ("hour", "hour", " / 3600"),
+        "minute" | "mi" | "n" => ("minute", "minute", " / 60"),
+        "second" | "ss" | "s" => ("second", "second", ""),
+        "millisecond" | "ms" => ("millisecond", "milliseconds", " * 1000"),
+        _ => return None,
+    })
+}
+
 /// `ASM-PROCID-NAME`: `OBJECT_NAME(@@PROCID)` and `OBJECT_SCHEMA_NAME(@@PROCID)`
 /// become the routine's own name and schema as literals.
 const PROCID_NAME: &str = "OBJECT_NAME(@@PROCID) / OBJECT_SCHEMA_NAME(@@PROCID) become the routine's own name and schema as its header writes them: equal while SQL Server stores the routine under that name, letter for letter (it was not renamed with sp_rename, nor first created under a name of another letter case and then altered).";
@@ -13828,6 +13844,85 @@ impl Cx<'_> {
             Some(n) if n < width => format!("CAST({out} AS varchar({n}))"),
             _ => out,
         })
+    }
+
+    /// PostgreSQL: DATEDIFF(hour | minute | second | millisecond, x, y), the
+    /// unit boundaries crossed: the difference of the two values truncated to
+    /// the unit, as an int, an error on both sides when it does not fit
+    /// (SQL Server 2022 against PostgreSQL 18,
+    /// eval/builtins/2026-12-21-datediff). The CAST to timestamp keeps
+    /// `date_trunc` of a date away from its timestamptz overload, which
+    /// depends on the session time zone.
+    ///
+    /// Both operands must be known to be date, datetime, smalldatetime or
+    /// datetime2. Milliseconds also refuse every operand that may hold
+    /// datetime's 1/300 s ticks (`free_of_datetime_ticks`).
+    fn datediff_time(&mut self, a: &[&[T]]) -> Option<String> {
+        let (unit, field, scale) = datediff_unit(&self.expr(a[0]))?;
+        let why = if !a[1..].iter().all(|x| {
+            matches!(
+                self.expr_dt(x),
+                Some(Dt::Date | Dt::DateTime | Dt::SmallDateTime | Dt::DateTime2(_))
+            )
+        }) {
+            Some("converted only where both values are known to be date, datetime, smalldatetime or datetime2; a string, time, datetimeoffset or a value of unknown type is not.")
+        } else if unit == "millisecond" && !a[1..].iter().all(|x| self.free_of_datetime_ticks(x)) {
+            Some("not converted where a value is, or may be made from, a datetime: datetime counts 1/300 s (.997 is .99666…) and DATEDIFF reads those ticks, so the count can be off by one against the value PostgreSQL holds.")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.note(
+                Status::NotConverted,
+                "tsql.datediff",
+                &format!("DATEDIFF({unit}, …) is {why}"),
+            );
+            return None;
+        }
+        let x = self.expr(a[1]).trim().to_string();
+        let y = self.expr(a[2]).trim().to_string();
+        let at =
+            |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('{field}', CAST({v} AS timestamp)))");
+        Some(format!("CAST(({} - {}){scale} AS integer)", at(&y), at(&x)))
+    }
+
+    /// Whether the value of `ts` cannot carry datetime's 1/300 s ticks: a
+    /// column, variable or literal of another type, SYSDATETIME(), or a CAST,
+    /// CONVERT or DATEADD to and from such a value. `CAST(d AS datetime2)` of
+    /// a datetime d keeps the ticks (.9966667). Anything else may.
+    fn free_of_datetime_ticks(&self, ts: &[T]) -> bool {
+        let ts = trimmed(ts);
+        let s = sig(ts);
+        let Some(&first) = s.first() else {
+            return false;
+        };
+        let t = &ts[first];
+        let last = ts.len() - 1;
+        if t.k == L_PAREN && matching(ts, first) == Some(last) {
+            return self.free_of_datetime_ticks(&ts[first + 1..last]);
+        }
+        let plain = matches!(
+            self.expr_dt(ts),
+            Some(Dt::Date | Dt::SmallDateTime | Dt::DateTime2(_) | Dt::Text)
+        );
+        match s.as_slice() {
+            [_, p, ..] if t.k == IDENT && ts[*p].k == L_PAREN && matching(ts, *p) == Some(last) => {
+                let a = split_commas(&ts[p + 1..last]);
+                let source = match (t.up().as_str(), a.len()) {
+                    ("CAST", 1) => match crate::tok::find_word(a[0], 0, "AS") {
+                        Some(at) => &a[0][..at],
+                        None => return false,
+                    },
+                    ("CONVERT", 2 | 3) => a[1],
+                    ("DATEADD", 3) => a[2],
+                    ("SYSDATETIME" | "SYSUTCDATETIME", 0) => return true,
+                    _ => return false,
+                };
+                plain && self.free_of_datetime_ticks(source)
+            }
+            // A literal, a variable or a (qualified) column name.
+            _ => plain && (s.len() == 1 || name_parts(ts).is_some()),
+        }
     }
 
     /// The DATEADD number as an integer, made the way T-SQL makes it: a

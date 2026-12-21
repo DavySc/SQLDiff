@@ -9,7 +9,7 @@ use sqldiff_core::Dialect;
 /// value a type.
 fn run(stmt: &str) -> (Conversion, String) {
     let src = format!(
-        "CREATE PROCEDURE dbo.p @s nvarchar(100), @d datetime2, @dt datetime, @day date, @sd smalldatetime, @d0 datetime2(0), @d3 datetime2(3), @d6 datetime2(6), @d7 datetime2(7)
+        "CREATE PROCEDURE dbo.p @s nvarchar(100), @d datetime2, @dt datetime, @day date, @sd smalldatetime, @d0 datetime2(0), @d3 datetime2(3), @d6 datetime2(6), @d7 datetime2(7), @tm time(3), @dto datetimeoffset
 AS
 BEGIN
     DECLARE @r nvarchar(max);
@@ -90,6 +90,151 @@ fn date_parts() {
         .notes
         .iter()
         .any(|n| n.rule == "ASM-TSQL-DATEFIRST-7"));
+}
+
+/// What the converter writes for DATEDIFF of an hour or less
+/// (eval/builtins/2026-12-21-datediff).
+fn boundaries(unit: &str, x: &str, y: &str) -> String {
+    let (field, scale) = match unit {
+        "hour" => ("hour", " / 3600"),
+        "minute" => ("minute", " / 60"),
+        "second" => ("second", ""),
+        _ => ("milliseconds", " * 1000"),
+    };
+    let at = |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('{field}', CAST({v} AS timestamp)))");
+    format!("CAST(({} - {}){scale} AS integer)", at(y), at(x))
+}
+
+#[test]
+fn datediff_of_an_hour_or_less() {
+    // The exact text, once per unit.
+    assert_eq!(
+        boundaries("hour", "p_d", "p_day"),
+        "CAST((EXTRACT(EPOCH FROM date_trunc('hour', CAST(p_day AS timestamp))) - EXTRACT(EPOCH FROM date_trunc('hour', CAST(p_d AS timestamp)))) / 3600 AS integer)"
+    );
+    for (words, unit) in [
+        (&["hour", "hh", "HH"][..], "hour"),
+        (&["minute", "mi", "n"][..], "minute"),
+        (&["second", "ss", "s"][..], "second"),
+    ] {
+        for w in words {
+            for (x, px) in [("@d", "p_d"), ("@dt", "p_dt"), ("@sd", "p_sd")] {
+                proven(
+                    &format!("SET @i = DATEDIFF({w}, {x}, @day);"),
+                    &format!("v_i := {};", boundaries(unit, px, "p_day")),
+                );
+            }
+        }
+    }
+    for w in ["millisecond", "ms"] {
+        for (x, px) in [
+            ("@d", "p_d"),
+            ("@d0", "p_d0"),
+            ("@sd", "p_sd"),
+            ("@day", "p_day"),
+        ] {
+            proven(
+                &format!("SET @i = DATEDIFF({w}, {x}, @d3);"),
+                &format!("v_i := {};", boundaries("millisecond", px, "p_d3")),
+            );
+        }
+    }
+    // datetime's 1/300 s ticks, also carried by a value made from one.
+    for x in [
+        "@dt",
+        "GETDATE()",
+        "CURRENT_TIMESTAMP",
+        "CAST(@dt AS datetime2)",
+        "CONVERT(datetime2, @dt)",
+        "CAST(CAST(@dt AS datetime2(7)) AS datetime2)",
+        "DATEADD(day, 1, @dt)",
+        "CAST(@s AS datetime)",
+    ] {
+        refused(
+            &format!("SET @i = DATEDIFF(ms, {x}, @d);"),
+            "made from, a datetime",
+        );
+        refused(
+            &format!("SET @i = DATEDIFF(millisecond, @d, {x});"),
+            "made from, a datetime",
+        );
+    }
+    // Strings, time, datetimeoffset and values of unknown type.
+    for x in [
+        "@s",
+        "'2024-01-01'",
+        "@tm",
+        "@dto",
+        "COALESCE(@d, @dt)",
+        "ISNULL(@d, @dt)",
+        "CASE WHEN @i = 1 THEN @d ELSE @dt END",
+    ] {
+        for u in ["hour", "ms"] {
+            refused(
+                &format!("SET @i = DATEDIFF({u}, {x}, @d);"),
+                "both values are known to be date",
+            );
+            refused(
+                &format!("SET @i = DATEDIFF({u}, @d, {x});"),
+                "both values are known to be date",
+            );
+        }
+    }
+    for u in ["week", "quarter", "microsecond", "nanosecond", "dayofyear"] {
+        refused(
+            &format!("SET @i = DATEDIFF({u}, @d, @d3);"),
+            "DATEDIFF counts boundaries",
+        );
+    }
+    // Day, month and year are as before.
+    proven(
+        "SET @i = DATEDIFF(day, @dt, @d);",
+        "v_i := ((p_d)::date - (p_dt)::date);",
+    );
+    let (_, line) = run("SET @i = DATEDIFF(year, @day, @d);");
+    assert_eq!(
+        line,
+        "v_i := (EXTRACT(YEAR FROM p_d) - EXTRACT(YEAR FROM p_day))::int;"
+    );
+}
+
+#[test]
+fn datediff_of_columns() {
+    let src = "CREATE TABLE dbo.t (a datetime2(3) NULL, b datetime2(3) NULL, c datetime NULL);
+GO
+CREATE VIEW dbo.v AS SELECT DATEDIFF(ms, a, b) AS x FROM dbo.t;
+GO
+CREATE VIEW dbo.w AS SELECT DATEDIFF(ms, a, c) AS x FROM dbo.t;
+GO
+CREATE VIEW dbo.h AS SELECT DATEDIFF(hour, c, a) AS x FROM dbo.t;
+";
+    let catalog = |d, ddl: &str| vec![sqldiff_core::Artifact::new("catalog.sql", d, ddl)];
+    let options = sqldiff_core::Options {
+        catalog_a: catalog(
+            Dialect::Tsql,
+            "CREATE TABLE dbo.t (a datetime2(3) NULL, b datetime2(3) NULL, c datetime NULL);",
+        ),
+        catalog_b: catalog(
+            Dialect::Postgres,
+            "CREATE TABLE t (a timestamp(3) NULL, b timestamp(3) NULL, c timestamp(3) NULL);",
+        ),
+        ..sqldiff_core::Options::default()
+    };
+    let c = convert_with(src, Dialect::Tsql, Dialect::Postgres, &options).unwrap();
+    assert!(
+        c.output.contains(&boundaries("millisecond", "a", "b")),
+        "{}",
+        c.output
+    );
+    assert!(
+        c.output.contains(&boundaries("hour", "c", "a")),
+        "{}",
+        c.output
+    );
+    let at = |line: usize| c.units.iter().find(|u| u.src.line == line).unwrap();
+    assert_eq!(at(3).checked, Status::Converted, "{:?}", at(3).notes);
+    assert_eq!(at(5).status, Status::NotConverted, "{:?}", at(5).notes);
+    assert_eq!(at(7).checked, Status::Converted, "{:?}", at(7).notes);
 }
 
 #[test]

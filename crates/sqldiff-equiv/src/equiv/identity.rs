@@ -791,6 +791,7 @@ const VALUE_HEADS: &[&str] = &[
     "dpart",
     "days",
     "daydiff",
+    "unitdiff",
     "date-add",
     "datefmt",
     "extract",

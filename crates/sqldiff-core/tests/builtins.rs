@@ -2,7 +2,8 @@
 //! them. Equal only where SQL Server 2022 and PostgreSQL 18 give the same
 //! value for every input of the types involved; the runs behind each case
 //! are in eval/builtins/2026-10-29 (styles.py, dateparts.py, probe*.sql) and,
-//! for CONVERT styles 21 and 121, eval/builtins/2026-12-21-styles121.
+//! for CONVERT styles 21 and 121, eval/builtins/2026-12-21-styles121, and
+//! for DATEDIFF of an hour or less, eval/builtins/2026-12-21-datediff.
 
 use sqldiff_core::{diff, Artifact, Dialect, Options, Report, Verdict};
 
@@ -11,13 +12,15 @@ const MS_DDL: &str = "CREATE TABLE dbo.M (Id int NOT NULL PRIMARY KEY, S varchar
   Q int NULL, Dto datetimeoffset NULL, D decimal(10,2) NULL, F float NULL, S2 varchar(10) NULL,
   B bigint NULL, W nvarchar(4000) NULL, V varchar(8000) NULL,
   T0 datetime2(0) NULL, T6 datetime2(6) NULL, T7 datetime2(7) NULL, Sd smalldatetime NULL,
-  Txt varchar(40) NULL, Mix datetime NULL);";
+  Txt varchar(40) NULL, Mix datetime NULL, Z datetime2(3) NULL,
+  Y datetimeoffset NULL);";
 const PG_DDL: &str = "CREATE TABLE M (Id integer NOT NULL PRIMARY KEY, S varchar(20) NULL, C char(5) NULL, NC char(5) NULL,
   N text NULL, T timestamp(3) NULL, Dt timestamp(3) NULL, Day date NULL, Tm time(3) NULL,
   Q integer NULL, Dto timestamptz NULL, D decimal(10,2) NULL, F double precision NULL,
   S2 varchar(10) NULL, B bigint NULL, W varchar(4000) NULL, V varchar(8000) NULL,
   T0 timestamp(0) NULL, T6 timestamp(6) NULL, T7 timestamp(6) NULL, Sd timestamp(0) NULL,
-  Txt varchar(40) NULL, Mix date NULL);";
+  Txt varchar(40) NULL, Mix date NULL, Z timestamptz NULL,
+  Y timestamp(3) NULL);";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Want {
@@ -181,6 +184,146 @@ fn date_parts() {
         ("YEAR(Dto)", "EXTRACT(YEAR FROM Dto)::int", NotEq),
         // YEAR of a time is 1900 in T-SQL.
         ("DATEPART(hour, Day)", "EXTRACT(HOUR FROM Day)::int", NotEq),
+    ]);
+}
+
+/// PostgreSQL's form of DATEDIFF of an hour or less, as the converter writes
+/// it.
+fn boundaries(field: &str, scale: &str, x: &str, y: &str) -> String {
+    let at = |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('{field}', CAST({v} AS timestamp)))");
+    format!("CAST(({} - {}){scale} AS integer)", at(y), at(x))
+}
+
+#[test]
+fn datediff_of_an_hour_or_less() {
+    let h = |x: &str, y: &str| boundaries("hour", " / 3600", x, y);
+    let mi = |x: &str, y: &str| boundaries("minute", " / 60", x, y);
+    let s = |x: &str, y: &str| boundaries("second", "", x, y);
+    let ms = |x: &str, y: &str| boundaries("milliseconds", " * 1000", x, y);
+    check(&[
+        ("DATEDIFF(hour, T, T6)", &h("T", "T6"), Eq(&[])),
+        ("DATEDIFF(hh, Day, T0)", &h("Day", "T0"), Eq(&[])),
+        ("DATEDIFF(mi, Sd, Day)", &mi("Sd", "Day"), Eq(&[])),
+        ("DATEDIFF(n, Dt, T)", &mi("Dt", "T"), Eq(&[])),
+        ("DATEDIFF(second, Dt, Sd)", &s("Dt", "Sd"), Eq(&[])),
+        ("DATEDIFF(ss, T7, T)", &s("T7", "T"), Eq(&[])),
+        ("DATEDIFF(millisecond, T, T6)", &ms("T", "T6"), Eq(&[])),
+        ("DATEDIFF(ms, Day, Sd)", &ms("Day", "Sd"), Eq(&[])),
+        (
+            "DATEDIFF(ms, CAST(Day AS datetime2(3)), T)",
+            &ms("CAST(Day AS timestamp(3))", "T"),
+            Eq(&[]),
+        ),
+        // y minus x: swapped operands, on either side.
+        ("DATEDIFF(hour, T, T6)", &h("T6", "T"), NotEq),
+        ("DATEDIFF(second, T6, T)", &s("T", "T6"), NotEq),
+        // Another unit, another scale.
+        ("DATEDIFF(minute, T, T6)", &h("T", "T6"), NotEq),
+        (
+            "DATEDIFF(minute, T, T6)",
+            &boundaries("hour", " / 60", "T", "T6"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(minute, T, T6)",
+            &boundaries("minute", " / 3600", "T", "T6"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(hour, T, T6)",
+            &boundaries("minute", " / 3600", "T", "T6"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(second, T, T6)",
+            &boundaries("second", " * 1000", "T", "T6"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(ms, T, T6)",
+            &boundaries("milliseconds", "", "T", "T6"),
+            NotEq,
+        ),
+        // Two units on the two sides of the minus.
+        (
+            "DATEDIFF(hour, T, T6)",
+            "CAST((EXTRACT(EPOCH FROM date_trunc('hour', CAST(T6 AS timestamp))) - EXTRACT(EPOCH FROM date_trunc('minute', CAST(T AS timestamp)))) / 3600 AS integer)",
+            NotEq,
+        ),
+        // Without the CAST, date_trunc of a date is a timestamptz.
+        (
+            "DATEDIFF(hour, Day, T)",
+            "CAST((EXTRACT(EPOCH FROM date_trunc('hour', CAST(T AS timestamp))) - EXTRACT(EPOCH FROM date_trunc('hour', Day))) / 3600 AS integer)",
+            NotEq,
+        ),
+        (
+            "DATEDIFF(hour, T, T6)",
+            &h("T", "T6").replace("AS integer)", "AS bigint)"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(hour, DATEADD(day, 1, T), T6)",
+            &h("T + make_interval(days => 1)", "T6"),
+            Eq(&[]),
+        ),
+        // Any other cast target: timestamp(0) rounds to the second.
+        (
+            "DATEDIFF(second, T, T6)",
+            &s("T", "T6").replace("T AS timestamp", "T AS timestamp(0)"),
+            NotEq,
+        ),
+        // A time zone on the PostgreSQL side only (Z is datetime2 in T-SQL).
+        ("DATEDIFF(hour, Z, T)", &h("Z", "T"), NotEq),
+        ("DATEDIFF(hour, T, Z)", &h("T", "Z"), NotEq),
+        // A time zone on the T-SQL side only.
+        ("DATEDIFF(hour, Y, T)", &h("Y", "T"), NotEq),
+        ("DATEDIFF(hour, T, Y)", &h("T", "Y"), NotEq),
+        // A time zone on the PostgreSQL side (Dto is timestamptz there).
+        ("DATEDIFF(hour, T, T6)", &h("Dto", "T6"), NotEq),
+        ("DATEDIFF(hour, Dto, T)", &h("Dto", "T"), NotEq),
+        // Mix is datetime in T-SQL and date in PostgreSQL here; datetime's
+        // ticks are not proven for milliseconds.
+        ("DATEDIFF(ms, Dt, T)", &ms("Dt", "T"), NotEq),
+        ("DATEDIFF(ms, T, Dt)", &ms("T", "Dt"), NotEq),
+        (
+            "DATEDIFF(ms, CAST(Dt AS datetime2), T)",
+            &ms("CAST(Dt AS timestamp)", "T"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(ms, CONVERT(datetime2, Dt), T)",
+            &ms("CAST(Dt AS timestamp)", "T"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(ms, DATEADD(day, 1, Dt), T)",
+            &ms("Dt + make_interval(days => 1)", "T"),
+            NotEq,
+        ),
+        // COALESCE and CASE widen; ISNULL rounds a clock read.
+        (
+            "DATEDIFF(hour, COALESCE(Day, Dt), T)",
+            &h("COALESCE(Day, Dt)", "T"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(hour, CASE WHEN Q = 1 THEN Day ELSE Dt END, T)",
+            &h("CASE WHEN Q = 1 THEN Day ELSE Dt END", "T"),
+            NotEq,
+        ),
+        (
+            "DATEDIFF(hour, T, ISNULL(Sd, SYSDATETIME()))",
+            &h("T", "COALESCE(Sd, statement_timestamp()::timestamp)"),
+            NotEq,
+        ),
+        // GETDATE() is a datetime.
+        (
+            "DATEDIFF(ms, T, GETDATE())",
+            &ms("T", "statement_timestamp()::timestamp"),
+            NotEq,
+        ),
+        // A string operand.
+        ("DATEDIFF(hour, S, T)", &h("S::timestamp", "T"), NotEq),
     ]);
 }
 
