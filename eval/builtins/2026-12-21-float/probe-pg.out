@@ -6,12 +6,17 @@ ERROR:  value out of range: overflow
 double precision|double precision|double precision|double precision|double precision
 0.8|0.30000000000000004|0.03333333333333333|0.03|1.2345678901234568e+18|900719925474099.2
 5e-324|4e-323
-ERROR:  value out of range: underflow
 7.41691286169067e-309|5e-324
+ERROR:  value out of range: underflow
 ERROR:  value out of range: underflow
 NOTICE:  a 2500
 NOTICE:  b -5
 NOTICE:  c 21
 NOTICE:  round 2
 NOTICE:  big 9007199254740992
+NOTICE:  big3 9007199254740996
+DO
+NOTICE:  case 2
+NOTICE:  coalesce 4
+NOTICE:  case int first 2
 DO

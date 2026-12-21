@@ -47,3 +47,15 @@ trunc 2
    
 - -
 big 9007199254740992
+   
+- -
+big3 9007199254740996
+   
+- -
+case 1
+   
+- -
+coalesce 3
+   
+- -
+case int first 1

@@ -34,3 +34,10 @@ SET @n = 7 * (1 + FLOOR(@r * 10)); SELECT 'c', @n;
 SET @n = CAST(2.5 AS float); SELECT 'trunc', @n;
 SELECT 'big', CAST(@b * @one AS bigint);
 GO
+-- bigint to float rounds to nearest (2^53 + 3 gives ...996), and CASE / COALESCE with a fraction in one branch
+DECLARE @b bigint = 9007199254740995, @one float = 1, @q int = 2, @f float = 1.5, @n int, @nf float = NULL, @r real = 3.5;
+SELECT 'big3', CAST(@b * @one AS bigint);
+SET @n = CASE WHEN @q = 1 THEN FLOOR(@f) ELSE @f END; SELECT 'case', @n;
+SET @n = COALESCE(FLOOR(@nf), @r); SELECT 'coalesce', @n;
+SET @n = CASE WHEN @q = 1 THEN @q ELSE @f END; SELECT 'case int first', @n;
+GO

@@ -17,3 +17,9 @@ do $$ declare n integer; b bigint := 9007199254740993; begin
  n := 2.5::float8; raise notice 'round %', n;
  raise notice 'big %', (b * 1::float8)::bigint;
 end $$;
+do $$ declare b bigint := 9007199254740995; q integer := 2; f float8 := 1.5; n integer; nf float8; r real := 3.5; begin
+ raise notice 'big3 %', (b * 1::float8)::bigint;
+ n := CASE WHEN q = 1 THEN floor(f) ELSE f END; raise notice 'case %', n;
+ n := COALESCE(floor(nf), r); raise notice 'coalesce %', n;
+ n := CASE WHEN q = 1 THEN q ELSE f END; raise notice 'case int first %', n;
+end $$;

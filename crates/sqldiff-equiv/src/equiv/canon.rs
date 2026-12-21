@@ -358,6 +358,70 @@ fn whole_float(t: &Ty) -> bool {
     t.fam == Fam::Float && t.scale == Some(0)
 }
 
+/// The type without the mark of a float that has no fraction.
+fn not_whole(t: Ty) -> Ty {
+    if whole_float(&t) {
+        Ty { scale: None, ..t }
+    } else {
+        t
+    }
+}
+
+/// The type of a value that is one of several (the branches of a CASE, the
+/// arguments of COALESCE): `first`, the type of the first typed one, unless
+/// the others say more about numbers.
+/// - Numbers of several kinds, or decimals of several precisions or scales,
+///   give the wider kind in both dialects: a float if one is a float, else
+///   a decimal of unknown scale. So an integer first branch does not make a
+///   float or a decimal in another branch a value without a fraction.
+/// - A float is without a fraction (`whole_float`) only if every value is
+///   an integer or such a float. A NULL constant adds nothing; a value of
+///   unknown type may have a fraction, so integers beside one are untyped
+///   as a whole.
+/// - Integers take the widest width.
+fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
+    let first = first?;
+    if !first.is_numeric() {
+        return Some(first);
+    }
+    let mut tys = Vec::new();
+    for (t, ty) in vals {
+        match ty {
+            _ if t.atom() == Some("null") || t.is("null") => {}
+            Some(ty) if ty.is_numeric() => tys.push(*ty),
+            // Unknown, or not a number: an integer beside it says nothing
+            // of the whole (untyped, as the value of unknown type is alone);
+            // a float or a decimal stays one that may have a fraction.
+            _ => {
+                return match first.fam {
+                    Fam::Int => None,
+                    Fam::Float => Some(not_whole(first)),
+                    _ => Some(Ty::of(Fam::Exact)),
+                }
+            }
+        }
+    }
+    let all = |f: Fam| tys.iter().all(|t| t.fam == f);
+    if all(Fam::Int) {
+        let len = tys.iter().map(|t| t.len).min().flatten();
+        let len = len.and(tys.iter().filter_map(|t| t.len).max());
+        return Some(Ty { len, ..first });
+    }
+    if tys.iter().any(|t| t.fam == Fam::Float) {
+        let real = tys.iter().all(|t| t.fam != Fam::Float || t.len == Some(24));
+        let whole = tys.iter().all(|t| t.fam == Fam::Int || whole_float(t));
+        return Some(Ty {
+            fam: Fam::Float,
+            len: Some(if real { 24 } else { 53 }),
+            scale: whole.then_some(0),
+        });
+    }
+    if all(Fam::Exact) && tys.iter().all(|t| *t == first) {
+        return Some(first);
+    }
+    Some(Ty::of(Fam::Exact))
+}
+
 /// A term made by arithmetic (an intermediate result, not a column).
 fn chained(t: &Term) -> bool {
     matches!(t.head(), "add" | "sub" | "mul" | "arith")
@@ -2218,6 +2282,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
+                let ty = branches_ty(ty, &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
                     kids.push(n("when", vec![w, vals.next().unwrap()]));
@@ -3118,7 +3183,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut args) {
                     return Ok((err, None));
                 }
-                let ty = args.iter().find_map(|x| x.1);
+                let ty = branches_ty(args.iter().find_map(|x| x.1), &args);
                 portable("coalesce", args, ty)
             }
             // NULLIF(a, b): NULL when a = b, else a, in both dialects.
@@ -3218,7 +3283,16 @@ impl<'a> Canon<'a> {
             }
             (Dialect::Tsql, "isnull", 2) => {
                 // ISNULL takes the type of its first argument; it equals COALESCE
-                // when the replacement is stored in that type unchanged.
+                // when the replacement is stored in that type unchanged. A
+                // float replacement that may have a fraction leaves the
+                // result one that may (`whole_float`).
+                let whole =
+                    |t: &Option<Ty>| t.is_some_and(|t| t.fam == Fam::Int || whole_float(&t));
+                let first_ty = if whole(&args[1].1) {
+                    first_ty
+                } else {
+                    first_ty.map(not_whole)
+                };
                 if self.is_bit(&first_ty) {
                     // The replacement is converted to bit: 0 stays 0, any other number is 1.
                     if let Some((t, _)) = self.bool_conv(&first_ty.unwrap(), &args[1], false) {
@@ -4523,11 +4597,12 @@ impl<'a> Canon<'a> {
     /// and a T-SQL decimal sum of known types that needs more than 38 digits
     /// (it overflows where PostgreSQL's numeric does not).
     fn arith_ty(&self, l: Option<Ty>, r: Option<Ty>) -> Option<Option<Ty>> {
+        // An operand of unknown type may have a fraction.
         let (Some(x), Some(y)) = (l, r) else {
-            return Some(l.or(r));
+            return Some(l.or(r).map(not_whole));
         };
         if !x.is_numeric() || !y.is_numeric() {
-            return Some(l.or(r));
+            return Some(l.or(r).map(not_whole));
         }
         let small = |t: &Ty| t.fam == Fam::Int && matches!(t.len, Some(1..=8));
         if self.d == Dialect::Tsql && small(&x) && small(&y) {

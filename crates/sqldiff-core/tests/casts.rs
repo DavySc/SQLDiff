@@ -208,6 +208,111 @@ fn whole_float_to_integer() {
         .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
         .collect();
     check(&cases, Dialect::Postgres);
+    // One of several values (CASE, IIF, COALESCE, ISNULL) is whole only if
+    // every one is: with Q = 2 and F = 1.5 the first stores 1 in SQL Server
+    // and 2 in PostgreSQL.
+    let same = |x: &str| (upd(x, x), Diff("equiv.cast-rounding"));
+    let cases = [
+        same("CASE WHEN Q = 1 THEN FLOOR(F) ELSE F END"),
+        same("CASE WHEN Q = 1 THEN FLOOR(F) ELSE F + 0.5 END"),
+        same("CASE WHEN Q = 1 THEN FLOOR(F) ELSE 0.5 END"),
+        same("CASE WHEN Q = 1 THEN FLOOR(F) ELSE D END"),
+        same("CASE WHEN Q = 1 THEN F ELSE FLOOR(F) END"),
+        // An integer first branch does not make the float one whole.
+        same("CASE WHEN Q = 1 THEN Q ELSE F END"),
+        // Decimals of several scales: not shown equal.
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN Q ELSE D END",
+                "CASE WHEN Q = 1 THEN Q ELSE D END",
+            ),
+            Unknown,
+        ),
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN D0 ELSE D END",
+                "CASE WHEN Q = 1 THEN D0 ELSE D END",
+            ),
+            Unknown,
+        ),
+        same("COALESCE(FLOOR(F), F)"),
+        same("COALESCE(FLOOR(F), 0.5)"),
+        same("COALESCE(Q, F)"),
+        // An operand of unknown type may have a fraction.
+        same("FLOOR(F) + (SELECT x FROM Nope)"),
+        same("CASE WHEN Q = 1 THEN FLOOR(F) ELSE (SELECT x FROM Nope) END"),
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN D0 ELSE (SELECT x FROM Nope) END",
+                "CASE WHEN Q = 1 THEN D0 ELSE (SELECT x FROM Nope) END",
+            ),
+            Unknown,
+        ),
+        (
+            upd(
+                "IIF(Q = 1, FLOOR(F), F)",
+                "CASE WHEN Q = 1 THEN FLOOR(F) ELSE F END",
+            ),
+            Diff("equiv.cast-rounding"),
+        ),
+        (
+            upd("ISNULL(FLOOR(F), F + 0.5)", "COALESCE(FLOOR(F), F + 0.5)"),
+            Diff("equiv.cast-rounding"),
+        ),
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN FLOOR(F) * 2 ELSE F * 2 END",
+                "CASE WHEN Q = 1 THEN FLOOR(F) * 2 ELSE F * 2 END",
+            ),
+            Diff("equiv.cast-rounding"),
+        ),
+        same("COALESCE(FLOOR(F), R)"),
+        // Every value whole: still the same on both sides.
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN FLOOR(F) WHEN Q = 2 THEN Q ELSE CEILING(F) END",
+                "CASE WHEN Q = 1 THEN FLOOR(F) WHEN Q = 2 THEN Q ELSE CEILING(F) END",
+            ),
+            Eq,
+        ),
+        (upd("COALESCE(FLOOR(F), Q)", "COALESCE(FLOOR(F), Q)"), Eq),
+        (
+            upd("COALESCE(FLOOR(F), NULL)", "COALESCE(FLOOR(F), NULL)"),
+            Eq,
+        ),
+        (
+            upd(
+                "ISNULL(FLOOR(F), CEILING(F))",
+                "COALESCE(FLOOR(F), CEILING(F))",
+            ),
+            Eq,
+        ),
+        (
+            upd(
+                "CASE WHEN Q = 1 THEN FLOOR(F) END",
+                "CASE WHEN Q = 1 THEN FLOOR(F) END",
+            ),
+            Eq,
+        ),
+    ];
+    let cases: Vec<(&str, &str, Want)> = cases
+        .iter()
+        .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    check(&cases, Dialect::Postgres);
+    // An integer beside a value of unknown type: equal only under the
+    // assumption that names the unknown type.
+    let (a, b) = upd(
+        "CASE WHEN Q = 1 THEN Q ELSE (SELECT x FROM Nope) END",
+        "CASE WHEN Q = 1 THEN Q ELSE (SELECT x FROM Nope) END",
+    );
+    let r = run(&a, &b, Dialect::Postgres, true);
+    assert!(
+        r.assumptions.iter().any(|x| x.id == "ASM-UNTYPED-STORE"),
+        "{:?} {:?}",
+        r.verdict(),
+        r.assumptions
+    );
     // Db2 for i products are not compared.
     check(&[("F * Q", "F * Q", Unknown)], Dialect::Db2i);
 }
