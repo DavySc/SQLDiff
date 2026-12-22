@@ -14,14 +14,14 @@ const MS_DDL: &str = "CREATE TABLE dbo.M (Id int NOT NULL PRIMARY KEY, S varchar
   B bigint NULL, W nvarchar(4000) NULL, V varchar(8000) NULL,
   T0 datetime2(0) NULL, T6 datetime2(6) NULL, T7 datetime2(7) NULL, Sd smalldatetime NULL,
   Txt varchar(40) NULL, Mix datetime NULL, Z datetime2(3) NULL,
-  Y datetimeoffset NULL);";
+  Y datetimeoffset NULL, R real NULL);";
 const PG_DDL: &str = "CREATE TABLE M (Id integer NOT NULL PRIMARY KEY, S varchar(20) NULL, C char(5) NULL, NC char(5) NULL,
   N text NULL, T timestamp(3) NULL, Dt timestamp(3) NULL, Day date NULL, Tm time(3) NULL,
   Q integer NULL, Dto timestamptz NULL, D decimal(10,2) NULL, F double precision NULL,
   S2 varchar(10) NULL, B bigint NULL, W varchar(4000) NULL, V varchar(8000) NULL,
   T0 timestamp(0) NULL, T6 timestamp(6) NULL, T7 timestamp(6) NULL, Sd timestamp(0) NULL,
   Txt varchar(40) NULL, Mix date NULL, Z timestamptz NULL,
-  Y timestamp(3) NULL);";
+  Y timestamp(3) NULL, R real NULL);";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Want {
@@ -1039,6 +1039,33 @@ fn trims_quotes_and_numbers() {
         ("SQRT(Q)", "sqrt(Q)", Eq(&[])),
         // sqrt(numeric) is a numeric with other digits than T-SQL's float.
         ("SQRT(D)", "sqrt(D)", NotEq),
+    ]);
+}
+
+/// A double times an integer is the same IEEE product on both sides
+/// (eval/builtins/2026-12-21-float). Every other product or quotient of a
+/// double may underflow, which is 0 in SQL Server and an error in
+/// PostgreSQL.
+#[test]
+fn double_times_integer() {
+    check(&[
+        ("F * Q", "F * Q", Eq(&[])),
+        ("Q * F", "F * Q", Eq(&[])),
+        ("F * B", "F * B", Eq(&[])),
+        ("F * 8", "F * 8", Eq(&[])),
+        ("CEILING(F * 8) * 100", "ceil(F * 8) * 100", Eq(&[])),
+        ("F * 8", "F * 9", NotEq),
+        ("F * Q", "F * B", NotEq),
+        // 1e-200 * 1e-200 is 0 in SQL Server, an underflow error in
+        // PostgreSQL.
+        ("F * F", "F * F", NotEq),
+        ("F * D", "F * D", NotEq),
+        ("F * 0.5", "F * 0.5", NotEq),
+        // 5e-324 / 3 likewise.
+        ("F / Q", "F / Q", NotEq),
+        ("F / 3", "F / 3", NotEq),
+        // real * int is a real in T-SQL, double precision in PostgreSQL.
+        ("R * Q", "R * Q", NotEq),
     ]);
 }
 

@@ -357,3 +357,46 @@ fn dateadd_truncates_a_fractional_number() {
         "  v_d := (v_d + make_interval(secs => v_n * 1.5));",
     );
 }
+
+/// `RAND() * n` and what the samples build on it: a random double times an
+/// integer is the same product on both sides, and CEILING or FLOOR of it is
+/// a whole number an integer variable takes unchanged. Without them the
+/// integer variable gets the product truncated in T-SQL and rounded in
+/// PostgreSQL.
+#[test]
+fn a_random_number_scaled_to_an_integer() {
+    let seen = |a: &str, b: &str| {
+        (
+            format!(
+                "  SET XACT_ABORT ON;\n  SET @n = {a};\n  UPDATE dbo.t SET v = @n WHERE id = @id;"
+            ),
+            format!("  v_n := {b};\n  UPDATE t SET v = v_n WHERE id = p_id;"),
+        )
+    };
+    for (a, b) in [
+        ("CEILING(RAND() * 30)", "CEILING(random() * 30)"),
+        (
+            "CEILING(RAND() * 30) * 100 + 1000",
+            "CEILING(random() * 30) * 100 + 1000",
+        ),
+        (
+            "@n * (1 + FLOOR(RAND() * 10))",
+            "v_n * (1 + FLOOR(random() * 10))",
+        ),
+        ("5 - CEILING(RAND() * @b)", "5 - CEILING(random() * v_b)"),
+    ] {
+        let (a, b) = seen(a, b);
+        let r = equal(&a, &b);
+        assert!(ids(&r).contains(&"ASM-RANDOM-FRESH"), "{:?}", ids(&r));
+    }
+    for (a, b) in [
+        ("RAND() * 30", "random() * 30"),
+        ("CEILING(RAND() * 30)", "CEILING(random() * 31)"),
+        ("CEILING(RAND() * 30)", "FLOOR(random() * 30)"),
+        ("CEILING(RAND() * 0.5)", "CEILING(random() * 0.5)"),
+        ("CEILING(RAND() / 3)", "CEILING(random() / 3)"),
+    ] {
+        let (a, b) = seen(a, b);
+        not_equal(&a, &b);
+    }
+}

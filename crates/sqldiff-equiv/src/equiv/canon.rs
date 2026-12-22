@@ -337,6 +337,91 @@ impl How {
 /// `sqldiff-convert` follows this switch.
 pub const MONEY_CHAINS: bool = true;
 
+/// Double precision: T-SQL float(53), PostgreSQL double precision.
+const DOUBLE: Ty = Ty {
+    fam: Fam::Float,
+    len: Some(53),
+    scale: None,
+};
+
+/// Double precision, with or without a fraction (`whole_float`).
+fn is_double(t: &Ty) -> bool {
+    t.fam == Fam::Float && t.len == Some(53)
+}
+
+/// A floating point value known to have no fraction (`scale` 0): the result
+/// of CEILING, FLOOR or trunc, and sums, differences and integer multiples
+/// of such values, which IEEE arithmetic keeps whole. Converting one to an
+/// integer drops nothing, so SQL Server (which truncates) and PostgreSQL
+/// (which rounds) agree, as `conv_rule` has it.
+fn whole_float(t: &Ty) -> bool {
+    t.fam == Fam::Float && t.scale == Some(0)
+}
+
+/// The type without the mark of a float that has no fraction.
+fn not_whole(t: Ty) -> Ty {
+    if whole_float(&t) {
+        Ty { scale: None, ..t }
+    } else {
+        t
+    }
+}
+
+/// The type of a value that is one of several (the branches of a CASE, the
+/// arguments of COALESCE): `first`, the type of the first typed one, unless
+/// the others say more about numbers.
+/// - Numbers of several kinds, or decimals of several precisions or scales,
+///   give the wider kind in both dialects: a float if one is a float, else
+///   a decimal of unknown scale. So an integer first branch does not make a
+///   float or a decimal in another branch a value without a fraction.
+/// - A float is without a fraction (`whole_float`) only if every value is
+///   an integer or such a float. A NULL constant adds nothing; a value of
+///   unknown type may have a fraction, so integers beside one are untyped
+///   as a whole.
+/// - Integers take the widest width.
+fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
+    let first = first?;
+    if !first.is_numeric() {
+        return Some(first);
+    }
+    let mut tys = Vec::new();
+    for (t, ty) in vals {
+        match ty {
+            _ if t.atom() == Some("null") || t.is("null") => {}
+            Some(ty) if ty.is_numeric() => tys.push(*ty),
+            // Unknown, or not a number: an integer beside it says nothing
+            // of the whole (untyped, as the value of unknown type is alone);
+            // a float or a decimal stays one that may have a fraction.
+            _ => {
+                return match first.fam {
+                    Fam::Int => None,
+                    Fam::Float => Some(not_whole(first)),
+                    _ => Some(Ty::of(Fam::Exact)),
+                }
+            }
+        }
+    }
+    let all = |f: Fam| tys.iter().all(|t| t.fam == f);
+    if all(Fam::Int) {
+        let len = tys.iter().map(|t| t.len).min().flatten();
+        let len = len.and(tys.iter().filter_map(|t| t.len).max());
+        return Some(Ty { len, ..first });
+    }
+    if tys.iter().any(|t| t.fam == Fam::Float) {
+        let real = tys.iter().all(|t| t.fam != Fam::Float || t.len == Some(24));
+        let whole = tys.iter().all(|t| t.fam == Fam::Int || whole_float(t));
+        return Some(Ty {
+            fam: Fam::Float,
+            len: Some(if real { 24 } else { 53 }),
+            scale: whole.then_some(0),
+        });
+    }
+    if all(Fam::Exact) && tys.iter().all(|t| *t == first) {
+        return Some(first);
+    }
+    Some(Ty::of(Fam::Exact))
+}
+
 /// A single-precision float type (`real`, `float(24)`).
 fn single(t: &Ty) -> bool {
     t.fam == Fam::Float && t.len == Some(24)
@@ -2431,7 +2516,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
-                let ty = self.widen_float(ty, &vals);
+                let ty = self.widen_float(branches_ty(ty, &vals), &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
                     kids.push(n("when", vec![w, vals.next().unwrap()]));
@@ -2490,7 +2575,11 @@ impl<'a> Canon<'a> {
         self.assume(asm::RANDOM_FRESH);
         (
             n("fresh", vec![a(kind), a(self.fresh_seq.to_string())]),
-            Some(Ty::of(fam)),
+            Some(if fam == Fam::Float {
+                DOUBLE
+            } else {
+                Ty::of(fam)
+            }),
         )
     }
 
@@ -2959,16 +3048,18 @@ impl<'a> Canon<'a> {
     /// first, with a result of unknown type (which may be a double, such as
     /// a single times a double) leaves the type unknown, so that storing
     /// the value in a single is not taken for a no-op. `ty` as it is for Db2.
+    /// `ty` is `branches_ty`'s: a double result is whole only where it said so.
     fn widen_float(&self, ty: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
         if self.d == Dialect::Db2i {
             return ty;
         }
         let double = |t: &Ty| t.fam == Fam::Float && t.len != Some(24);
         if vals.iter().any(|v| v.1.is_some_and(|t| double(&t))) {
+            // Keep the mark of a float without a fraction (`whole_float`)
+            // that `branches_ty` gave only when every value is whole.
             return Some(Ty {
-                fam: Fam::Float,
-                len: Some(53),
-                scale: None,
+                scale: ty.filter(whole_float).and(Some(0)),
+                ..DOUBLE
             });
         }
         let unknown = |v: &(Term, Option<Ty>)| {
@@ -3366,7 +3457,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut args) {
                     return Ok((err, None));
                 }
-                let ty = self.widen_float(args.iter().find_map(|x| x.1), &args);
+                let ty = self.widen_float(branches_ty(args.iter().find_map(|x| x.1), &args), &args);
                 portable("coalesce", args, ty)
             }
             // NULLIF(a, b): NULL when a = b, else a, in both dialects.
@@ -3466,7 +3557,16 @@ impl<'a> Canon<'a> {
             }
             (Dialect::Tsql, "isnull", 2) => {
                 // ISNULL takes the type of its first argument; it equals COALESCE
-                // when the replacement is stored in that type unchanged.
+                // when the replacement is stored in that type unchanged. A
+                // float replacement that may have a fraction leaves the
+                // result one that may (`whole_float`).
+                let whole =
+                    |t: &Option<Ty>| t.is_some_and(|t| t.fam == Fam::Int || whole_float(&t));
+                let first_ty = if whole(&args[1].1) {
+                    first_ty
+                } else {
+                    first_ty.map(not_whole)
+                };
                 if self.is_bit(&first_ty) {
                     // The replacement is converted to bit: 0 stays 0, any other number is 1.
                     if let Some((t, _)) = self.bool_conv(&first_ty.unwrap(), &args[1], false) {
@@ -3636,13 +3736,18 @@ impl<'a> Canon<'a> {
                         scale: Some(0),
                         ..t
                     },
+                    // Of a float: a float without a fraction (`whole_float`).
+                    (Dialect::Tsql, Fam::Float) => Ty {
+                        scale: Some(0),
+                        ..t
+                    },
                     (Dialect::Tsql, _) => t,
                     (_, Fam::Exact) => Ty::of(Fam::Exact),
-                    _ => Ty {
-                        fam: Fam::Float,
-                        len: Some(53),
-                        scale: None,
+                    (_, Fam::Float) => Ty {
+                        scale: Some(0),
+                        ..DOUBLE
                     },
+                    _ => DOUBLE,
                 };
                 let h = if name == "floor" { "floor" } else { "ceil" };
                 let x = args[0].0.clone();
@@ -3943,8 +4048,9 @@ impl<'a> Canon<'a> {
                     },
                 };
                 // ceil and floor give a whole number, which trunc leaves as
-                // it is: trunc(ceil(x)) is ceil(x).
-                if args[0].0.is("ceil") || args[0].0.is("floor") {
+                // it is: trunc(ceil(x)) is ceil(x). So does any other float
+                // without a fraction (`whole_float`).
+                if args[0].0.is("ceil") || args[0].0.is("floor") || whole_float(&t) {
                     return Ok((args.swap_remove(0).0, Some(ty)));
                 }
                 portable("trunc", args, Some(ty))
@@ -3987,11 +4093,14 @@ impl<'a> Canon<'a> {
     /// plus an interval back into a date. `None` for any other sum.
     fn pg_date_add(&mut self, l: &Expr, r: &Expr, to_date: bool) -> R<Option<(Term, Option<Ty>)>> {
         // The operands are lowered again when this is not DATEADD: a table
-        // they read must keep its occurrence number.
+        // they read must keep its occurrence number, and a random draw its
+        // number and its place as the statement's first (`fresh`).
         let seen = self.seen_tables.clone();
+        let draws = (self.rand_seen, self.fresh_seq);
         let t = self.pg_date_add_once(l, r, to_date)?;
         if t.is_none() {
             self.seen_tables = seen;
+            (self.rand_seen, self.fresh_seq) = draws;
         }
         Ok(t)
     }
@@ -4775,6 +4884,13 @@ impl<'a> Canon<'a> {
                     self.assume(asm::UNTYPED);
                 }
                 if matches!(op, "*" | "/" | "%") && !both_int {
+                    if op == "*" && self.double_times_int(lty, rty) {
+                        let mut v = vec![lt, rt];
+                        v.sort();
+                        // A whole double times an integer is whole.
+                        let scale = any(&whole_float).then_some(0);
+                        return Ok((n("mul", v), Some(Ty { scale, ..DOUBLE })));
+                    }
                     if let Some(ty) = (op == "*").then(|| self.mul_ty(lty, rty)).flatten() {
                         let mut v = vec![lt, rt];
                         v.sort();
@@ -4984,6 +5100,24 @@ impl<'a> Canon<'a> {
         (n(head, v), ty)
     }
 
+    /// Whether `*` multiplies a double precision value by an integer, in
+    /// T-SQL or PostgreSQL. Both convert the integer to a double (rounded to
+    /// nearest above 2^53) and multiply as IEEE doubles; both raise an error
+    /// when the product overflows (SQL Server 2022 and PostgreSQL 18,
+    /// eval/builtins/2026-12-21-float). A product that underflows to zero is
+    /// 0 in SQL Server and an error in PostgreSQL, which is why a double
+    /// times a double, a double times a decimal and every double division
+    /// stay per dialect; an integer is 0 or at least 1 in size, so its
+    /// product with a double never underflows. A real is left out (real in
+    /// T-SQL, double precision in PostgreSQL).
+    fn double_times_int(&self, l: Option<Ty>, r: Option<Ty>) -> bool {
+        let (Some(x), Some(y)) = (l, r) else {
+            return false;
+        };
+        matches!(self.d, Dialect::Tsql | Dialect::Postgres)
+            && ((is_double(&x) && y.fam == Fam::Int) || (x.fam == Fam::Int && is_double(&y)))
+    }
+
     /// The type of an exact product of two exact numbers (integers or
     /// decimals), or None where it may not be exact. PostgreSQL multiplies
     /// numerics exactly. T-SQL gives decimal(p1 + p2 + 1, s1 + s2), exact
@@ -5032,11 +5166,12 @@ impl<'a> Canon<'a> {
     /// and a T-SQL decimal sum of known types that needs more than 38 digits
     /// (it overflows where PostgreSQL's numeric does not).
     fn arith_ty(&self, l: Option<Ty>, r: Option<Ty>) -> Option<Option<Ty>> {
+        // An operand of unknown type may have a fraction.
         let (Some(x), Some(y)) = (l, r) else {
-            return Some(l.or(r));
+            return Some(l.or(r).map(not_whole));
         };
         if !x.is_numeric() || !y.is_numeric() {
-            return Some(l.or(r));
+            return Some(l.or(r).map(not_whole));
         }
         let small = |t: &Ty| t.fam == Fam::Int && matches!(t.len, Some(1..=8));
         if self.d == Dialect::Tsql && small(&x) && small(&y) {
@@ -5052,10 +5187,13 @@ impl<'a> Canon<'a> {
         }
         if x.fam == Fam::Float || y.fam == Fam::Float {
             let len = if real(&x) { Some(24) } else { Some(53) };
+            // The sum or difference of whole numbers is whole: floats
+            // without a fraction (`whole_float`) and integers.
+            let whole = |t: &Ty| t.fam == Fam::Int || whole_float(t);
             return Some(Some(Ty {
                 fam: Fam::Float,
                 len,
-                scale: None,
+                scale: (whole(&x) && whole(&y)).then_some(0),
             }));
         }
         // Decimal digits before and after the point.
