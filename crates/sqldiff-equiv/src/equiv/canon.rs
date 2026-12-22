@@ -2497,7 +2497,6 @@ impl<'a> Canon<'a> {
                     }
                     None => kids.push(a("-")),
                 }
-                let mut ty = None;
                 let mut conds = Vec::new();
                 let mut vals = Vec::new();
                 for (w, t) in whens {
@@ -2506,9 +2505,7 @@ impl<'a> Canon<'a> {
                     } else {
                         self.cond(w)?.0
                     });
-                    let (t, tty) = self.expr(t)?;
-                    ty = ty.or(tty);
-                    vals.push((t, tty));
+                    vals.push(self.expr(t)?);
                 }
                 if let Some(e) = els {
                     vals.push(self.expr(e)?);
@@ -2516,6 +2513,16 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
+                // The first typed THEN result. A CASE whose THEN results
+                // are all NULL constants has its ELSE's type (#526); with a
+                // THEN of unknown type it has none, whatever the ELSE.
+                let null = |v: &(Term, Option<Ty>)| v.0.atom() == Some("null") || v.0.is("null");
+                let thens = &vals[..whens.len()];
+                let ty = if thens.iter().all(null) {
+                    vals.iter().find_map(|v| v.1)
+                } else {
+                    thens.iter().find_map(|v| v.1)
+                };
                 let ty = self.widen_float(branches_ty(ty, &vals), &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
@@ -5237,9 +5244,21 @@ impl<'a> Canon<'a> {
                 .column(col)?
                 .target;
         }
-        match ty?.fam {
+        let ty = ty?;
+        match ty.fam {
             Fam::Date => Target::of("DATE", &[], self.d),
             Fam::Bool => Target::of("BOOLEAN", &[], self.d),
+            // A variable or parameter keeps its declared type (an
+            // expression's may be another: DATEADD of a string is a
+            // datetime), which `Ty` holds as a column's does: T-SQL datetime
+            // and smalldatetime by their ticks, the others by their digits.
+            Fam::Timestamp if t.is("sym") => match (self.d, ty.scale, ty.len) {
+                (Dialect::Tsql, Some(300), _) => Target::of("DATETIME", &[], self.d),
+                (Dialect::Tsql, Some(60), _) => Target::of("SMALLDATETIME", &[], self.d),
+                (Dialect::Tsql, None, Some(p)) => Target::of("DATETIME2", &[p], self.d),
+                (Dialect::Postgres, None, Some(p)) => Target::of("TIMESTAMP", &[p], self.d),
+                _ => None,
+            },
             _ => None,
         }
     }

@@ -400,3 +400,91 @@ fn a_random_number_scaled_to_an_integer() {
         not_equal(&a, &b);
     }
 }
+
+/// A string literal compared with a date/time variable converts to the
+/// variable's declared type, as it does against a column of that type
+/// (SQL Server 2022 and PostgreSQL 18 both read '20220101' as that day).
+/// Against an expression the type may be another (DATEADD of a string is a
+/// datetime), so only a variable or parameter takes this rule.
+#[test]
+fn a_date_literal_against_a_timestamp_variable() {
+    let test = |a: &str, b: &str| {
+        (
+            format!("  SET XACT_ABORT ON;\n  IF {a}\n    UPDATE dbo.t SET v = 1 WHERE id = @id;"),
+            format!("  IF {b} THEN\n    UPDATE t SET v = 1 WHERE id = p_id;\n  END IF;"),
+        )
+    };
+    for (a, b) in [
+        ("@d >= '20220101'", "v_d >= '20220101'"),
+        ("'20220101' <= @d", "'20220101' <= v_d"),
+        ("@d = '2022-01-01 10:00:00'", "v_d = '2022-01-01 10:00:00'"),
+    ] {
+        let (a, b) = test(a, b);
+        equal(&a, &b);
+    }
+    for (a, b) in [
+        ("@d >= '20220101'", "v_d >= '20220102'"),
+        ("@d >= '20220101'", "v_d > '20220101'"),
+        // Not a date in either: left as each dialect's own conversion.
+        ("@d >= 'soon'", "v_d >= 'soon'"),
+        (
+            "DATEADD(day, 1, @d) >= '20220101'",
+            "(v_d + make_interval(days => 1)) >= '20220101'",
+        ),
+    ] {
+        let (a, b) = test(a, b);
+        not_equal(&a, &b);
+    }
+}
+
+/// The same against a parameter of T-SQL datetime or smalldatetime, which
+/// read a literal their own way: milliseconds round to 1/300 s and seconds
+/// to minutes, where PostgreSQL's timestamp(3) and timestamp(0) parameters
+/// compare the literal as written. Only a literal both read alike is equal.
+#[test]
+fn a_date_literal_against_a_datetime_parameter() {
+    let run = |ms: &str, pg: &str, lit: &str| {
+        let a = format!(
+            "CREATE PROCEDURE dbo.p @id int, @o {ms}\nAS\nBEGIN\n  SET XACT_ABORT ON;\n  IF @o >= {lit}\n    UPDATE dbo.t SET v = 1 WHERE id = @id;\nEND\n"
+        );
+        let b = format!(
+            "CREATE OR REPLACE PROCEDURE p(p_id integer, p_o {pg})\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  IF p_o >= {lit} THEN\n    UPDATE t SET v = 1 WHERE id = p_id;\n  END IF;\nEND;\n$$;\n"
+        );
+        let opts = Options {
+            catalog_a: vec![Artifact::new("ca.sql", Dialect::Tsql, CATALOG_T)],
+            catalog_b: vec![Artifact::new("cb.sql", Dialect::Postgres, CATALOG_P)],
+            ..Options::default()
+        };
+        let r = diff(
+            &Artifact::new("a.sql", Dialect::Tsql, &a),
+            &Artifact::new("b.sql", Dialect::Postgres, &b),
+            &opts,
+        );
+        matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions)
+    };
+    assert!(run("datetime", "timestamp(3)", "'20220101'"));
+    assert!(run("smalldatetime", "timestamp(0)", "'20220101'"));
+    assert!(run(
+        "datetime2(3)",
+        "timestamp(3)",
+        "'2022-01-01 10:00:00.123'"
+    ));
+    // .123 is .123333… in datetime.
+    assert!(!run(
+        "datetime",
+        "timestamp(3)",
+        "'2022-01-01 10:00:00.123'"
+    ));
+    // 10:00:31 is 10:01 in smalldatetime.
+    assert!(!run(
+        "smalldatetime",
+        "timestamp(0)",
+        "'2022-01-01 10:00:31'"
+    ));
+    // SQL Server reads seven digits, PostgreSQL rounds to six.
+    assert!(!run(
+        "datetime2(7)",
+        "timestamp",
+        "'2022-01-01 10:00:00.1234567'"
+    ));
+}
