@@ -3,7 +3,8 @@
 //! value for every input of the types involved; the runs behind each case
 //! are in eval/builtins/2026-10-29 (styles.py, dateparts.py, probe*.sql) and,
 //! for CONVERT styles 21 and 121, eval/builtins/2026-12-21-styles121, and
-//! for DATEDIFF of an hour or less, eval/builtins/2026-12-21-datediff.
+//! for DATEDIFF of an hour or less, eval/builtins/2026-12-21-datediff, and for
+//! DATEPART below a second, eval/builtins/2026-12-22-datepart-fraction.
 
 use sqldiff_core::{diff, Artifact, Dialect, Options, Report, Verdict};
 
@@ -185,6 +186,166 @@ fn date_parts() {
         // YEAR of a time is 1900 in T-SQL.
         ("DATEPART(hour, Day)", "EXTRACT(HOUR FROM Day)::int", NotEq),
     ]);
+}
+
+/// DATEPART below a second (eval/builtins/2026-12-22-datepart-fraction).
+#[test]
+fn datepart_below_a_second() {
+    let ms = |x: &str| format!("(CAST(floor(EXTRACT(MILLISECONDS FROM {x})) AS integer) % 1000)");
+    let mcs = |x: &str| format!("(CAST(EXTRACT(MICROSECONDS FROM {x}) AS integer) % 1000000)");
+    const F: &[&str] = &["ASM-FRACTIONAL-SECONDS"];
+    check(&[
+        ("DATEPART(millisecond, T)", &ms("T"), Eq(&[])),
+        ("DATEPART(ms, T6)", &ms("T6"), Eq(&[])),
+        ("DATEPART(microsecond, T0)", &mcs("T0"), Eq(&[])),
+        ("DATEPART(mcs, Sd)", &mcs("Sd"), Eq(&[])),
+        (
+            "DATEPART(ms, CAST(Day AS datetime2(3)))",
+            &ms("CAST(Day AS timestamp(3))"),
+            Eq(&[]),
+        ),
+        (
+            "DATEPART(mcs, DATEADD(day, 1, T6))",
+            &mcs("T6 + make_interval(days => 1)"),
+            Eq(&[]),
+        ),
+        // Another part, another field, another divisor.
+        ("DATEPART(ms, T6)", &mcs("T6"), NotEq),
+        ("DATEPART(mcs, T6)", &ms("T6"), NotEq),
+        ("DATEPART(ms, T)", &ms("T6"), NotEq),
+        (
+            "DATEPART(ms, T)",
+            &ms("T").replace("% 1000", "% 100"),
+            NotEq,
+        ),
+        (
+            "DATEPART(mcs, T)",
+            &mcs("T").replace("% 1000000", "% 1000"),
+            NotEq,
+        ),
+        (
+            "DATEPART(mcs, T)",
+            &mcs("T").replace("MICROSECONDS", "MILLISECONDS"),
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, T)",
+            &ms("T").replace("MILLISECONDS", "MICROSECONDS"),
+            NotEq,
+        ),
+        // The whole seconds left in.
+        (
+            "DATEPART(ms, T)",
+            "CAST(floor(EXTRACT(MILLISECONDS FROM T)) AS integer)",
+            NotEq,
+        ),
+        (
+            "DATEPART(mcs, T)",
+            "CAST(EXTRACT(MICROSECONDS FROM T) AS integer)",
+            NotEq,
+        ),
+        // Without floor the cast rounds (59.9999 to 60000).
+        (
+            "DATEPART(ms, T6)",
+            "(CAST(EXTRACT(MILLISECONDS FROM T6) AS integer) % 1000)",
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, T6)",
+            &ms("T6").replace("floor", "round"),
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, T6)",
+            &ms("T6").replace("AS integer", "AS smallint"),
+            NotEq,
+        ),
+        // timestamptz on the PostgreSQL side (Z is datetime2 in T-SQL).
+        ("DATEPART(ms, Z)", &ms("Z"), NotEq),
+        // A time zone on the T-SQL side (Y is datetimeoffset there).
+        ("DATEPART(ms, Y)", &ms("Y"), NotEq),
+        // datetime's ticks, directly or carried.
+        ("DATEPART(ms, Dt)", &ms("Dt"), NotEq),
+        ("DATEPART(mcs, Dt)", &mcs("Dt"), NotEq),
+        (
+            "DATEPART(ms, CAST(Dt AS datetime2))",
+            &ms("CAST(Dt AS timestamp)"),
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, DATEADD(day, 1, Dt))",
+            &ms("Dt + make_interval(days => 1)"),
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, GETDATE())",
+            &ms("statement_timestamp()::timestamp"),
+            NotEq,
+        ),
+        // A date is an error on SQL Server.
+        ("DATEPART(ms, Day)", &ms("CAST(Day AS timestamp)"), NotEq),
+        ("DATEPART(ms, Day)", &ms("Day"), NotEq),
+        // COALESCE and CASE widen.
+        (
+            "DATEPART(ms, COALESCE(T, T6))",
+            &ms("COALESCE(T, T6)"),
+            NotEq,
+        ),
+        (
+            "DATEPART(ms, CASE WHEN Q = 1 THEN T ELSE T6 END)",
+            &ms("CASE WHEN Q = 1 THEN T ELSE T6 END"),
+            NotEq,
+        ),
+        // A string.
+        ("DATEPART(ms, S)", &ms("S::timestamp"), NotEq),
+    ]);
+    // datetime2(7): the 7th digit is assumed absent.
+    check_as(
+        &[
+            ("DATEPART(ms, T7)", &ms("T7"), Eq(F)),
+            ("DATEPART(mcs, T7)", &mcs("T7"), Eq(F)),
+        ],
+        true,
+    );
+}
+
+/// A T-SQL date or string is not a value DATEPART(millisecond) is proven of,
+/// even where PostgreSQL holds the column as a timestamp.
+#[test]
+fn datepart_below_a_second_needs_a_t_sql_timestamp() {
+    let view = |d, q: &str| Artifact::new("q.sql", d, q);
+    let options = Options {
+        catalog_a: vec![Artifact::new(
+            "catalog.sql",
+            Dialect::Tsql,
+            "CREATE TABLE dbo.N (Id int NOT NULL, A date NULL, S varchar(30) NULL, T datetime2(3) NULL);",
+        )],
+        catalog_b: vec![Artifact::new(
+            "catalog.sql",
+            Dialect::Postgres,
+            "CREATE TABLE N (Id integer NOT NULL, A timestamp(3) NULL, S timestamp(3) NULL, T timestamp(3) NULL);",
+        )],
+        ..Options::default()
+    };
+    for (column, equal) in [("T", true), ("A", false), ("S", false)] {
+        let r = diff(
+            &view(
+                Dialect::Tsql,
+                &format!("CREATE VIEW dbo.V AS SELECT Id, DATEPART(ms, {column}) AS x FROM dbo.N;"),
+            ),
+            &view(
+                Dialect::Postgres,
+                &format!("CREATE OR REPLACE VIEW V AS SELECT Id, (CAST(floor(EXTRACT(MILLISECONDS FROM {column})) AS integer) % 1000) AS x FROM N;"),
+            ),
+            &options,
+        );
+        assert_eq!(
+            matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions),
+            equal,
+            "{column}: {:?}",
+            r.verdict()
+        );
+    }
 }
 
 /// PostgreSQL's form of DATEDIFF of an hour or less, as the converter writes

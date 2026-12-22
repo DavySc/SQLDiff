@@ -8931,12 +8931,24 @@ impl<'a> Cx<'a> {
                 ("@@SERVERNAME", false) => "@@SERVERNAME is the SQL Server instance name; PostgreSQL has no instance name (cluster_name and inet_server_addr() are other things)",
                 ("@@SPID", false) => "@@SPID: pg_backend_pid() is a process id, not a session id that SQL Server tables hold",
                 ("@@VERSION", false) => "@@VERSION: version() returns PostgreSQL's own text; code that parses SQL Server's version string must be rewritten",
+                ("@@SERVICENAME", false) => "@@SERVICENAME is the SQL Server service (instance) name; PostgreSQL has no counterpart",
                 (_, false) => "T-SQL global variable with no PostgreSQL equivalent",
                 (_, true) => "T-SQL global variable with no Db2 for i equivalent",
             };
             let rule = format!("tsql.{}", up.trim_start_matches('@').to_ascii_lowercase());
             self.step_ts(&rule, at);
-            self.note(Status::NotConverted, &rule, reason);
+            // The instance's own name and version string are SQL Server's
+            // metadata: no rule can make their PostgreSQL output equal.
+            if !self.db2() && matches!(up.as_str(), "@@SERVERNAME" | "@@VERSION" | "@@SERVICENAME")
+            {
+                let reason = sqldiff_units::impossible::reason(
+                    sqldiff_units::impossible::INSTANCE_METADATA,
+                    reason,
+                );
+                self.note(Status::NotConverted, &rule, &reason);
+            } else {
+                self.note(Status::NotConverted, &rule, reason);
+            }
             return v.to_string();
         }
         if let Some(name) = self.declared(v) {
@@ -10215,6 +10227,9 @@ impl<'a> Cx<'a> {
                 if is_weekday(&p) {
                     self.note(Status::Assumptions, "ASM-TSQL-DATEFIRST-7", "DATEPART(weekday, …) becomes EXTRACT(DOW …) + 1: Sunday is 1, as with SET DATEFIRST 7 (the us_english default). Equal if the session keeps DATEFIRST 7.");
                     return Some(format!("(EXTRACT(DOW FROM {})::int + 1)", e(self, 1)));
+                }
+                if let Some(part) = fraction_part(&p) {
+                    return self.datepart_fraction(part, a[1]);
                 }
                 match date_part(&p)? {
                     // EXTRACT(SECOND …) keeps the fraction and ::int rounds it
@@ -12457,6 +12472,16 @@ fn date_part(p: &str) -> Option<&'static str> {
     })
 }
 
+/// A DATEPART part below a second that PostgreSQL converts: its name.
+/// Separate from `date_part`, which also serves DATEDIFF.
+fn fraction_part(p: &str) -> Option<&'static str> {
+    Some(match p.trim().to_ascii_lowercase().as_str() {
+        "millisecond" | "ms" => "millisecond",
+        "microsecond" | "mcs" => "microsecond",
+        _ => return None,
+    })
+}
+
 /// A DATEDIFF part of an hour or less that PostgreSQL converts: the part's
 /// name, `date_trunc`'s field and what scales the difference of the epoch
 /// seconds. Separate from `date_part`, which also serves DATEPART.
@@ -14112,6 +14137,46 @@ impl Cx<'_> {
         let at =
             |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('{field}', CAST({v} AS timestamp)))");
         Some(format!("CAST(({} - {}){scale} AS integer)", at(&y), at(&x)))
+    }
+
+    /// PostgreSQL: DATEPART(millisecond | microsecond, x). EXTRACT's fields
+    /// count the whole seconds too, so the remainder is taken; the
+    /// parentheses keep `%` together inside a product (SQL Server 2022
+    /// against PostgreSQL 18, eval/builtins/2026-12-22-datepart-fraction).
+    ///
+    /// x must be known to be smalldatetime or datetime2 and free of
+    /// datetime's 1/300 s ticks (`free_of_datetime_ticks`): DATEPART reads
+    /// them (.997 is 996 ms and 996666 µs, PostgreSQL's value 997 and
+    /// 997000). A date is an error on SQL Server. datetime2(7) holds under
+    /// ASM-FRACTIONAL-SECONDS: PostgreSQL rounds a 7th digit, DATEPART cuts
+    /// it.
+    fn datepart_fraction(&mut self, part: &str, x: &[T]) -> Option<String> {
+        let dt = self.expr_dt(x);
+        let why = match dt {
+            Some(Dt::Date) => Some("an error on SQL Server for a date, so there is no value to convert."),
+            Some(Dt::DateTime) => Some("not converted for datetime: datetime counts 1/300 s (.997 is .99666…) and DATEPART reads those ticks, which the value PostgreSQL holds does not have."),
+            Some(Dt::SmallDateTime | Dt::DateTime2(_)) if !self.free_of_datetime_ticks(x) => Some("not converted where the value may be made from a datetime: datetime counts 1/300 s (.997 is .99666…), CAST and DATEADD keep that, and DATEPART reads it."),
+            Some(Dt::SmallDateTime | Dt::DateTime2(_)) => None,
+            _ => Some("converted only where the value is known to be smalldatetime or datetime2; a string, time, datetimeoffset or a value of unknown type is not."),
+        };
+        if let Some(why) = why {
+            self.note(
+                Status::NotConverted,
+                "tsql.builtin",
+                &format!("DATEPART({part}, …) is {why}"),
+            );
+            return None;
+        }
+        if dt == Some(Dt::DateTime2(7)) {
+            self.note(Status::Assumptions, "ASM-FRACTIONAL-SECONDS", "T-SQL keeps 7 fractional digits (100 ns) by default and DATEPART cuts the 7th; PostgreSQL keeps at most 6 (microseconds) and rounds it.");
+        }
+        let v = self.expr(x).trim().to_string();
+        Some(match part {
+            "millisecond" => {
+                format!("(CAST(floor(EXTRACT(MILLISECONDS FROM {v})) AS integer) % 1000)")
+            }
+            _ => format!("(CAST(EXTRACT(MICROSECONDS FROM {v}) AS integer) % 1000000)"),
+        })
     }
 
     /// Whether the value of `ts` cannot carry datetime's 1/300 s ticks: a

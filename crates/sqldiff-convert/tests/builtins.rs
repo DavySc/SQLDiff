@@ -198,6 +198,124 @@ fn datediff_of_an_hour_or_less() {
     );
 }
 
+/// What the converter writes for DATEPART of a part below a second
+/// (eval/builtins/2026-12-22-datepart-fraction).
+fn fraction(part: &str, x: &str) -> String {
+    match part {
+        "millisecond" => format!("(CAST(floor(EXTRACT(MILLISECONDS FROM {x})) AS integer) % 1000)"),
+        _ => format!("(CAST(EXTRACT(MICROSECONDS FROM {x}) AS integer) % 1000000)"),
+    }
+}
+
+#[test]
+fn datepart_below_a_second() {
+    for (words, part) in [
+        (&["millisecond", "ms", "MS"][..], "millisecond"),
+        (&["microsecond", "mcs", "MCS"][..], "microsecond"),
+    ] {
+        for w in words {
+            for (x, px) in [
+                ("@sd", "p_sd"),
+                ("@d0", "p_d0"),
+                ("@d3", "p_d3"),
+                ("@d6", "p_d6"),
+                ("@d7", "p_d7"),
+                ("@d", "p_d"),
+                ("CAST(@day AS datetime2)", "CAST(p_day AS timestamp)"),
+            ] {
+                proven(
+                    &format!("SET @i = DATEPART({w}, {x});"),
+                    &format!("v_i := {};", fraction(part, px)),
+                );
+            }
+        }
+        // A 7th digit is under ASM-FRACTIONAL-SECONDS.
+        let (c, _) = run(&format!("SET @i = DATEPART({part}, @d7);"));
+        assert!(
+            unit(&c)
+                .notes
+                .iter()
+                .any(|n| n.text.contains("DATEPART cuts the 7th")),
+            "{:?}",
+            unit(&c).notes
+        );
+        // The remainder stays inside a product.
+        proven(
+            &format!("SET @i = 2 * DATEPART({part}, @d3);"),
+            &format!("v_i := 2 * {};", fraction(part, "p_d3")),
+        );
+        refused(
+            &format!("SET @i = DATEPART({part}, @day);"),
+            "an error on SQL Server for a date",
+        );
+        refused(
+            &format!("SET @i = DATEPART({part}, @dt);"),
+            "not converted for datetime",
+        );
+        // datetime's 1/300 s ticks carried by a value made from one.
+        for x in [
+            "CAST(@dt AS datetime2)",
+            "CONVERT(datetime2, @dt)",
+            "CAST(@dt AS smalldatetime)",
+            "CAST(CAST(@dt AS datetime2(7)) AS datetime2)",
+            "DATEADD(day, 1, CAST(@dt AS datetime2))",
+        ] {
+            refused(
+                &format!("SET @i = DATEPART({part}, {x});"),
+                "may be made from a datetime",
+            );
+        }
+        for x in [
+            "@s",
+            "'2024-01-01'",
+            "@tm",
+            "@dto",
+            "@nosuch",
+            "COALESCE(@d, @d3)",
+            "ISNULL(@d, @d3)",
+            "CASE WHEN @i = 1 THEN @d ELSE @d3 END",
+        ] {
+            refused(
+                &format!("SET @i = DATEPART({part}, {x});"),
+                "known to be smalldatetime or datetime2",
+            );
+        }
+    }
+    // The other parts are as before.
+    proven(
+        "SET @i = DATEPART(ss, @dt);",
+        "v_i := floor(EXTRACT(SECOND FROM p_dt))::int;",
+    );
+    for part in [
+        "nanosecond",
+        "week",
+        "quarter",
+        "dayofyear",
+        "iso_week",
+        "tzoffset",
+    ] {
+        refused(
+            &format!("SET @i = DATEPART({part}, @d3);"),
+            "DATEPART() is a T-SQL built-in",
+        );
+    }
+}
+
+/// Db2 for i output does not change.
+#[test]
+fn datepart_below_a_second_on_db2() {
+    let src =
+        "CREATE TABLE t (d datetime2(3));\nGO\nSELECT DATEPART(ms, d), DATEPART(mcs, d) FROM t;\n";
+    let c = convert(src, Dialect::Tsql, Dialect::Db2i).unwrap();
+    assert!(!c.output.contains("EXTRACT("), "{}", c.output);
+    assert!(
+        c.units.iter().flat_map(|u| &u.notes).any(|n| n.text
+            == "DATEPART() is a T-SQL built-in that Db2 for i does not have; no rule yet."),
+        "{:?}",
+        c.units.iter().map(|u| &u.notes).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn datediff_of_columns() {
     let src = "CREATE TABLE dbo.t (a datetime2(3) NULL, b datetime2(3) NULL, c datetime NULL);
