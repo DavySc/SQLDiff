@@ -337,6 +337,17 @@ impl How {
 /// `sqldiff-convert` follows this switch.
 pub const MONEY_CHAINS: bool = true;
 
+/// A single-precision float type (`real`, `float(24)`).
+fn single(t: &Ty) -> bool {
+    t.fam == Fam::Float && t.len == Some(24)
+}
+
+/// Whether converting a float of type `src` to `dst` may narrow it: `dst` is
+/// single and `src` is double or of unknown width.
+fn narrows_float(dst: &Ty, src: &Ty) -> bool {
+    single(dst) && !single(src)
+}
+
 /// A term made by arithmetic (an intermediate result, not a column).
 fn chained(t: &Term) -> bool {
     matches!(t.head(), "add" | "sub" | "mul" | "arith")
@@ -369,6 +380,13 @@ struct Binding {
     /// subquery elsewhere in the statement may reuse the alias.
     unique: Option<Vec<String>>,
 }
+
+/// The `time` kind of PostgreSQL's `statement_timestamp()` outside a
+/// routine: the start of the client message. It never equals another
+/// dialect's per-statement clock (`stmt`), and [`super::compare`] leaves that
+/// pair unexplained. The `!` sorts it where `stmt` sorts, so sorted operands
+/// pair up the same way on both sides.
+pub(crate) const MESSAGE_CLOCK: &str = "stmt!msg";
 
 #[derive(Clone)]
 pub struct Canon<'a> {
@@ -1366,7 +1384,8 @@ impl<'a> Canon<'a> {
                 dst.len.is_none()
                     || (src.len.is_some() && dst.len >= src.len && dst.scale == src.scale)
             }
-            Fam::Float => dst.len >= src.len,
+            // A double does not fit a single (`conv_rule`).
+            Fam::Float => !narrows_float(dst, src),
             // Fewer fractional digits (or other ticks) round the value. A time
             // of unknown precision (SYSDATETIME(), now()) is the time source's
             // question, not this one.
@@ -2206,6 +2225,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
+                let ty = self.widen_float(ty, &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
                     kids.push(n("when", vec![w, vals.next().unwrap()]));
@@ -2377,7 +2397,7 @@ impl<'a> Canon<'a> {
         // clock has 6 digits, so the cast changes nothing; SYSDATETIME()'s
         // 7th digit is dropped (ASM-CLOCK-FRACTION-6). Not for datetime
         // (1/300 s ticks) or fewer than 6 digits, which round differently.
-        if v.0 == n("time", vec![a("stmt")])
+        if (v.0 == n("time", vec![a("stmt")]) || v.0 == n("time", vec![a(MESSAGE_CLOCK)]))
             && dst.fam == Fam::Timestamp
             && dst.scale.is_none()
             && dst.len == Some(6)
@@ -2549,7 +2569,11 @@ impl<'a> Canon<'a> {
                 to,
             );
         }
-        if v.1.is_none() {
+        // Not a value of unknown type that goes to a single: it may be a
+        // double (`conv_rule`).
+        let maybe_narrows =
+            single(&dst) && self.d != Dialect::Db2i && self.other != Some(Dialect::Db2i);
+        if v.1.is_none() && !maybe_narrows {
             let castable = matches!(
                 dst.fam,
                 Fam::Int | Fam::Exact | Fam::Float | Fam::VarChar | Fam::Char
@@ -2631,7 +2655,11 @@ impl<'a> Canon<'a> {
     }
 
     /// Whether converting a `src` value to `dst` gives the same result in
-    /// every dialect (eval/casts has the runs behind each line).
+    /// every dialect (eval/casts has the runs behind each line). A double
+    /// (or a float of unknown width) to a single does not: a value too small
+    /// for a single (1e-50) becomes 0 in SQL Server and an underflow error
+    /// in PostgreSQL (SQL Server 2022, PostgreSQL 18). `convert` treats a
+    /// value of unknown type going to a single the same way.
     fn conv_rule(&self, src: Option<Ty>, dst: Ty, how: How) -> Rule {
         use Fam::*;
         let Some(src) = src else { return Rule::Dialect };
@@ -2693,7 +2721,7 @@ impl<'a> Canon<'a> {
             // T-SQL truncates (1.5 → 1, -1.5 → -1); PostgreSQL rounds,
             // numeric half away from zero and float half to even.
             (Exact | Float, Int) if self.d == Dialect::Tsql => Rule::Trunc,
-            (Float, Float) => Rule::Same,
+            (Float, Float) if !narrows_float(&dst, &src) => Rule::Same,
             (Uuid, Uuid) | (Geography, Geography) | (NoCompare, NoCompare) => Rule::Same,
             // Explicit casts truncate silently on both sides, and storing too
             // long a string fails on both; a T-SQL variable truncates where a
@@ -2717,6 +2745,33 @@ impl<'a> Canon<'a> {
             }
             _ => Rule::Dialect,
         }
+    }
+
+    /// The type of a COALESCE or CASE whose results have the types in
+    /// `vals`, given `ty`, the first known one. With a double among them the
+    /// result is a double on both sides, whatever comes first. A single
+    /// first, with a result of unknown type (which may be a double, such as
+    /// a single times a double) leaves the type unknown, so that storing
+    /// the value in a single is not taken for a no-op. `ty` as it is for Db2.
+    fn widen_float(&self, ty: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
+        if self.d == Dialect::Db2i {
+            return ty;
+        }
+        let double = |t: &Ty| t.fam == Fam::Float && t.len != Some(24);
+        if vals.iter().any(|v| v.1.is_some_and(|t| double(&t))) {
+            return Some(Ty {
+                fam: Fam::Float,
+                len: Some(53),
+                scale: None,
+            });
+        }
+        let unknown = |v: &(Term, Option<Ty>)| {
+            v.1.is_none() && v.0.head() != "null" && v.0.atom() != Some("null")
+        };
+        if ty.is_some_and(|t| single(&t)) && vals.iter().any(unknown) {
+            return None;
+        }
+        ty
     }
 
     /// A call to a scalar user function the side's catalog holds: `ufn`
@@ -3102,7 +3157,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut args) {
                     return Ok((err, None));
                 }
-                let ty = args.iter().find_map(|x| x.1);
+                let ty = self.widen_float(args.iter().find_map(|x| x.1), &args);
                 portable("coalesce", args, ty)
             }
             // NULLIF(a, b): NULL when a = b, else a, in both dialects.
@@ -3591,7 +3646,10 @@ impl<'a> Canon<'a> {
             (Dialect::Postgres, "statement_timestamp", 0) if self.kind != UnitKind::Script => {
                 self.time("call")
             }
-            (Dialect::Postgres, "statement_timestamp", 0) => self.time("stmt"),
+            // A script may be sent as one message of several statements, so
+            // there too it is not the statement's own time. With one statement
+            // per message it is, so the pair is not proven, not different.
+            (Dialect::Postgres, "statement_timestamp", 0) => self.time(MESSAGE_CLOCK),
             (Dialect::Postgres, "now" | "transaction_timestamp", 0) => self.time("txn"),
             (Dialect::Postgres, "clock_timestamp", 0) => self.time("clock"),
             (Dialect::Db2i, "now", 0) => self.time("stmt"),
