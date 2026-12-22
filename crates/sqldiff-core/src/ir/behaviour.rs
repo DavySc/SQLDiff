@@ -2265,10 +2265,12 @@ impl<'x, 'a> Collector<'x, 'a> {
     }
 
     /// The (rule, anchor) of every divergence between any pair of outcomes
-    /// of the two sides under the scenarios, leaving out a read capped by
-    /// [`ReadPairing`]: only [`Self::persists`] reads this, to drop an
-    /// assumption from a finding, and such a pair shows nothing about that,
-    /// so the finding keeps the assumption.
+    /// of the two sides under the scenarios, leaving out what a pair would
+    /// show only under a [`Cap`] (a read capped by [`ReadPairing`], or a
+    /// divergence of a pair where side B stopped at a placeholder that
+    /// [`Self::seen_before_stop`] does not lift): only [`Self::persists`]
+    /// reads this, to drop an assumption from a finding, and such a pair shows
+    /// nothing about that, so the finding keeps the assumption.
     fn divergences_of(&self, sc: &Kind, scen_a: &Scenario, scen_b: &Scenario) -> Divergences {
         let (pa, pb) = self.outcomes(sc, scen_a, scen_b);
         let (ps, exact) = pairs(&pa, &pb);
@@ -2276,6 +2278,8 @@ impl<'x, 'a> Collector<'x, 'a> {
         let rb: Vec<Reads> = pb.iter().map(|o| reads(&self.sb, o)).collect();
         // Made at the first read only one side of a pair makes.
         let pairing = OnceCell::new();
+        // Once per outcome of B, not once per pair.
+        let stops: Vec<Option<(NodeId, usize)>> = pb.iter().map(|o| self.stop(o)).collect();
         let mut out = BTreeSet::new();
         for &(i, j) in &ps {
             if !self.spend() {
@@ -2298,7 +2302,10 @@ impl<'x, 'a> Collector<'x, 'a> {
                 &self.al,
                 (!exact).then_some(&unpaired as Unpaired),
             ) {
-                if x.unpaired.is_none() {
+                let stopped = stops[j].is_some_and(|at| {
+                    !self.seen_before_stop((x.rule, &x.anchor), at, &pb[j], &ra[i], &rb[j])
+                });
+                if x.unpaired.is_none() && !stopped {
                     out.insert((x.rule, x.anchor));
                 }
             }
@@ -4319,6 +4326,54 @@ mod cap_tests {
         assert!(!before(&[Empty, Rows], &[Empty], vec![read, stop]));
         // Read only after the stop.
         assert!(!before(&[Rows], &[Empty], vec![stop, read]));
+    }
+
+    /// Issue #533: a pair that stopped at a placeholder shows nothing about
+    /// which assumption a finding rests on, so [`Collector::persists`] does
+    /// not count it.
+    #[test]
+    fn a_pair_stopped_at_a_placeholder_does_not_count_for_persists() {
+        let tsql = crate::Artifact::new(
+            "a.sql",
+            Dialect::Tsql,
+            "CREATE PROCEDURE dbo.p AS\nBEGIN\n  DECLARE @T TABLE (a int);\n  \
+             INSERT INTO @T VALUES (1);\n  INSERT INTO dbo.u (a) SELECT a FROM @T;\nEND\n",
+        );
+        let shown = |raise: &str| {
+            let pg = crate::Artifact::new(
+                "b.sql",
+                Dialect::Postgres,
+                format!(
+                    "CREATE PROCEDURE p()\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  \
+                     CREATE TEMP TABLE tv__dbo__p__t (a integer);\n  {raise}\n  \
+                     INSERT INTO pg_temp.tv__dbo__p__t VALUES (1);\n  \
+                     INSERT INTO u (a) SELECT a FROM pg_temp.tv__dbo__p__t;\nEND;\n$$;\n"
+                ),
+            );
+            let (a, b) = (
+                Analyzed::new(&tsql, Side::A, 3),
+                Analyzed::new(&pg, Side::B, 3),
+            );
+            let env = Env::from_flips(&BTreeMap::new());
+            let sc = env.scenario();
+            let file_work = FileWork {
+                start: sqldiff_model::work::now().total(),
+                cap: file_work_cap(1, 0),
+                offset: 0,
+            };
+            let (ra, rb) = (
+                routines_of(&a).first().cloned(),
+                routines_of(&b).first().cloned(),
+            );
+            let c = Collector::new(&a, &b, env, ra, rb, Rc::new(Cell::new(0)), file_work);
+            c.divergences_of(&Kind::Baseline, &sc, &sc)
+                .iter()
+                .any(|(rule, _)| *rule == "txn.temp-state")
+        };
+        assert!(shown("RAISE EXCEPTION 'no product version';"));
+        assert!(!shown(
+            "RAISE EXCEPTION 'sqldiff: statement at source line 4 was not converted';"
+        ));
     }
 }
 
