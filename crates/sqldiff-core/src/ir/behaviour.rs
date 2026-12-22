@@ -2352,23 +2352,21 @@ impl<'x, 'a> Collector<'x, 'a> {
             .copied()
             .take_while(|&n| n != stop)
             .collect();
-        rb.iter()
-            .filter(|(k, _, _)| k == anchor)
-            .any(|(k, t, st)| {
-                let states = |r: &Reads| {
-                    r.iter()
-                        .filter(|(x, y, _)| x == k && y == t)
-                        .map(|x| x.2)
-                        .collect::<Vec<_>>()
-                };
-                let a = states(ra);
-                !a.is_empty()
-                    && !a.contains(st)
-                    && states(rb).len() == 1
-                    && ob.temp_reads.iter().any(|(n, y, _)| {
-                        y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
-                    })
-            })
+        rb.iter().filter(|(k, _, _)| k == anchor).any(|(k, t, st)| {
+            let states = |r: &Reads| {
+                r.iter()
+                    .filter(|(x, y, _)| x == k && y == t)
+                    .map(|x| x.2)
+                    .collect::<Vec<_>>()
+            };
+            let a = states(ra);
+            !a.is_empty()
+                && !a.contains(st)
+                && states(rb).len() == 1
+                && ob.temp_reads.iter().any(|(n, y, _)| {
+                    y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
+                })
+        })
     }
 
     fn read_pairing(&self, a: (&[Outcome], &[Reads]), b: (&[Outcome], &[Reads])) -> ReadPairing {
@@ -4307,13 +4305,7 @@ mod cap_tests {
             let mut o = Outcome::empty();
             o.trace = super::super::interp::Trace::new(trace);
             o.temp_reads = b.iter().map(|&s| (read, t.clone(), s)).collect();
-            c.seen_before_stop(
-                ("txn.temp-state", &key),
-                (stop, 1),
-                &o,
-                &seen(a),
-                &seen(b),
-            )
+            c.seen_before_stop(("txn.temp-state", &key), (stop, 1), &o, &seen(a), &seen(b))
         };
         use TempState::{Empty, Rows};
         // Read once, before the stop, in a state A never sees.

@@ -450,3 +450,66 @@ fn seven_digit_parameters_and_returns() {
         r.assumptions
     );
 }
+
+/// The finding lines of `r` that name a column the catalogs type differently,
+/// as (A line, witness).
+fn column_findings(r: &Report) -> Vec<(usize, String)> {
+    r.findings
+        .iter()
+        .filter(|f| f.witness.contains("in SQL Server and"))
+        .map(|f| (f.a.as_ref().map_or(0, |a| a.start_line), f.witness.clone()))
+        .collect()
+}
+
+/// Issue #535 item 7: a column one statement (or IF condition) of a unit
+/// reads is not held against the next one, whether the first one was read or
+/// not: `Canon::reset` starts each item with none.
+#[test]
+fn a_column_is_held_against_the_statement_that_touches_it_only() {
+    let _ci = ci_collation_scope(true);
+    let cases = [
+        // A statement, then one on matched columns.
+        (
+            "SELECT Mix FROM dbo.M;\nSELECT Id, N FROM dbo.M;\n",
+            "SELECT Mix FROM M;\nSELECT Id, N FROM M;\n",
+            1,
+            true,
+        ),
+        // A statement the engine does not read (it is compared as its
+        // tokens), after it read the column.
+        (
+            "SELECT Id FROM dbo.M WHERE Mix IS NULL AND dbo.f(N) = 1;\nSELECT Id, N FROM dbo.M;\n",
+            "SELECT Id FROM M WHERE Mix IS NULL AND f(N) = 1;\nSELECT Id, N FROM M;\n",
+            1,
+            // Not proven for the call: no column reason is written.
+            false,
+        ),
+        // An IF condition (`ctl_item`).
+        (
+            "CREATE PROCEDURE dbo.p\nAS\nBEGIN\n  SET NOCOUNT ON;\n  IF EXISTS (SELECT 1 FROM dbo.M WHERE Mix IS NULL)\n    SELECT Id, N FROM dbo.M;\nEND\n",
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nBEGIN\n  IF EXISTS (SELECT 1 FROM M WHERE Mix IS NULL) THEN\n    PERFORM Id, N FROM M;\n  END IF;\nEND;\n$$;\n",
+            5,
+            true,
+        ),
+    ];
+    for (a, b, line, named) in cases {
+        let r = run("datetime", "date", a, b);
+        assert!(!equal(&r), "{a}");
+        let found = column_findings(&r);
+        for (at, w) in &found {
+            assert_eq!(*at, line, "{a}: {w}");
+        }
+        assert_eq!(!found.is_empty(), named, "{a}: {:?}", r.findings);
+    }
+}
+
+/// The predicate of a filtered unique index is compared by `same_stmt_in`,
+/// which checks the columns too.
+#[test]
+fn an_index_predicate_reading_the_column_is_not_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    let a = "CREATE UNIQUE INDEX ix ON dbo.M (N) WHERE Mix IS NOT NULL;";
+    let b = "CREATE UNIQUE INDEX ix ON M (N) NULLS NOT DISTINCT WHERE Mix IS NOT NULL;";
+    shown_equal("date", "date", a, b);
+    not_proven("datetime", "date", a, b);
+}
