@@ -115,3 +115,32 @@ fn a_diff_reports_the_rounding() {
         .any(|f| f.rule == "equiv.column-type" && f.witness.contains("1/300")));
     assert!(r.assumptions.iter().all(|a| a.id != TICK));
 }
+
+/// Issue #530: the converted artifact itself compares the column with a
+/// value of more digits than a tick, so the assumption is not granted.
+#[test]
+fn a_check_against_a_finer_column_is_not_proven() {
+    let c = pg("CREATE TABLE dbo.Ev (Id int NOT NULL PRIMARY KEY, At datetime NOT NULL, B datetime2(3) NOT NULL, CONSTRAINT ck CHECK (At <= B));\n");
+    assert!(
+        c.units[0].status >= Status::Unproven,
+        "{:#?}",
+        c.units[0].notes
+    );
+    assert!(
+        c.report
+            .unknown_reasons
+            .iter()
+            .chain(c.report.findings.iter().map(|f| &f.witness))
+            .any(|r| r.contains("column ev.at") && r.contains("ASM-DATETIME-TICK does not hold")),
+        "{:#?}",
+        c.report
+    );
+    // Against another datetime column it is.
+    let c = pg("CREATE TABLE dbo.Ev (Id int NOT NULL PRIMARY KEY, At datetime NOT NULL, B datetime NOT NULL, CONSTRAINT ck CHECK (At <= B));\n");
+    assert_eq!(
+        c.units[0].status,
+        Status::Assumptions,
+        "{:#?}",
+        c.units[0].notes
+    );
+}

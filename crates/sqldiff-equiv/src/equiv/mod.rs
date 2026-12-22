@@ -190,8 +190,11 @@ fn items(unit: &Unit, schema: &Schema, peer: &Schema, by_name: bool, other: Dial
             ),
         };
         let columns = c.column_pairs(&term);
+        let breaks = c.take_breaks();
+        let columns = join_reasons(columns, breaks.clone());
         out.push(Item {
             columns,
+            breaks,
             term,
             nodes,
             asm: std::mem::take(&mut c.asm),
@@ -202,6 +205,13 @@ fn items(unit: &Unit, schema: &Schema, peer: &Schema, by_name: bool, other: Dial
     }
     c.reset();
     c.lift(out)
+}
+
+fn join_reasons(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The binary variables a statement passes to a geography-from-WKB call, with
@@ -305,8 +315,11 @@ fn ctl_item(c: &mut Canon, unit: &Unit, m: &lower::Ctl) -> Item {
         ),
     };
     let columns = c.column_pairs(&term);
+    let breaks = c.take_breaks();
+    let columns = join_reasons(columns, breaks.clone());
     Item {
         columns,
+        breaks,
         term,
         // The anchor last: `start` places a marker by it.
         nodes: vec![m.node.clone(), m.anchor.clone()],
@@ -1782,6 +1795,7 @@ fn same_stmt_in(
             None => c.stmt(&st)?,
         };
         let columns = c.column_pairs(&t);
+        let columns = join_reasons(columns, c.take_breaks());
         Ok((t, std::mem::take(&mut c.asm), columns))
     };
     let (tx, mut asms, cx) = match lowered(x, ua, sa, sb, ub) {
@@ -6136,7 +6150,11 @@ fn compare_pair(
         }
     }
     let m = unexplained[0];
-    let what = compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m));
+    let mut what =
+        compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m));
+    if let Some(why) = x.breaks.as_ref().or(y.breaks.as_ref()) {
+        what = format!("{what}; {why}");
+    }
     push(
         out,
         "equiv.unproven",

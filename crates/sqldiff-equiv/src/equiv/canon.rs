@@ -473,6 +473,65 @@ struct Binding {
 /// pair up the same way on both sides.
 pub(crate) const MESSAGE_CLOCK: &str = "stmt!msg";
 
+/// Column type pairs a conversion check accepts only under an assumption
+/// about the values.
+enum PairKind {
+    /// T-SQL `datetime` against `timestamp(3)` (ASM-DATETIME-TICK).
+    Tick,
+    /// T-SQL `datetime2(7)` against `timestamp(6)` (ASM-FRACTIONAL-SECONDS).
+    Seven,
+}
+
+/// A table's key and a column's lower-case name.
+type Column = (String, String);
+
+/// Where a `datetime` value comes from.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Column(Column),
+    /// A column of a derived table or CTE, of which only the type is left.
+    Derived(String),
+}
+
+/// Something a statement does to a column of a pair, and the words for it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Break {
+    Tick(Source, String),
+    Seven(Column, String),
+}
+
+/// What a lowered expression's value holds that a comparison or a store can
+/// break an assumption with.
+#[derive(Clone, Default)]
+struct Grain {
+    /// A T-SQL `datetime` column it may be.
+    tick: Option<Source>,
+    /// A value of more digits than a tick shows it may be, described.
+    fine: Option<String>,
+    /// A T-SQL `datetime2(7)` column it may be.
+    seven: Option<Column>,
+    /// It may be SYSDATETIME(), with its 7th digit.
+    clock: bool,
+}
+
+impl Grain {
+    fn add(&mut self, other: &Grain) {
+        self.tick = self.tick.take().or_else(|| other.tick.clone());
+        self.fine = self.fine.take().or_else(|| other.fine.clone());
+        self.seven = self.seven.take().or_else(|| other.seven.clone());
+        self.clock |= other.clock;
+    }
+}
+
+/// A date and time literal that datetime does not hold as written: more
+/// than 3 fraction digits, or a third one other than 0, 3 and 7.
+fn off_tick_literal(s: &str) -> bool {
+    match super::literal::fraction_digits(s) {
+        Some(n) => n > 3 || n == 3 && !s.trim_end().ends_with(['0', '3', '7']),
+        None => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Canon<'a> {
     pub d: Dialect,
@@ -490,6 +549,15 @@ pub struct Canon<'a> {
     pub discharged: Vec<String>,
     /// The statement being lowered evaluates its expressions for one row.
     single_row: bool,
+    /// What the expressions lowered so far in the enclosing expression hold
+    /// ([`Grain`]), and what the one lowered last does.
+    grain: Grain,
+    last: Grain,
+    /// What the statement does that breaks ASM-DATETIME-TICK or
+    /// ASM-FRACTIONAL-SECONDS if the columns it does it to are the pairs
+    /// those cover, and the reasons for those that are (`column_pairs`).
+    breaks: BTreeSet<Break>,
+    broken: BTreeSet<String>,
     /// Random draws (`RAND()`, `random()`) lowered in the statement so far.
     rand_seen: usize,
     /// Queries (`query_inner`) the lowering is inside of, at this point.
@@ -925,6 +993,10 @@ impl<'a> Canon<'a> {
             other: None,
             peer: None,
             touched: Default::default(),
+            grain: Default::default(),
+            last: Default::default(),
+            breaks: Default::default(),
+            broken: Default::default(),
             in_pred: false,
             listed: None,
             names: Vec::new(),
@@ -962,6 +1034,10 @@ impl<'a> Canon<'a> {
         self.excluded = None;
         self.names.clear();
         self.touched.get_mut().clear();
+        self.grain = Default::default();
+        self.last = Default::default();
+        self.breaks.clear();
+        self.broken.clear();
         self.output = None;
         self.rows = false;
     }
@@ -1285,6 +1361,200 @@ impl<'a> Canon<'a> {
         }
     }
 
+    /// The reasons the statement just lowered visibly breaks the assumption
+    /// a column pair rests on, as `column_pairs` found them; clears them.
+    pub fn take_breaks(&mut self) -> Option<String> {
+        let b = std::mem::take(&mut self.broken);
+        (!b.is_empty()).then(|| b.into_iter().collect::<Vec<_>>().join("; "))
+    }
+
+    /// Whether this lowering looks for code that visibly breaks
+    /// ASM-DATETIME-TICK or ASM-FRACTIONAL-SECONDS: the T-SQL side of a
+    /// conversion check against PostgreSQL. Its types tell `datetime` from
+    /// `datetime2`; PostgreSQL's do not, and a diff does not accept the
+    /// column pairs at all.
+    fn tracks_grain(&self) -> bool {
+        self.d == Dialect::Tsql
+            && self.other == Some(Dialect::Postgres)
+            && self.peer.is_some()
+            && super::compare::ci_collation()
+    }
+
+    /// The column `t` reads, if T-SQL types it `datetime` or `datetime2(7)`.
+    /// Whether PostgreSQL's type makes it the pair an assumption covers is
+    /// left to `column_pairs`, which reads both catalogs.
+    fn pair_of(&self, t: &Term) -> Option<(PairKind, Column)> {
+        let at = match t.head() {
+            "col" => 0,
+            "image" => 1,
+            _ => return None,
+        };
+        self.pair_column(t.kid(at)?.atom()?, t.kid(at + 1)?.atom()?)
+    }
+
+    fn pair_column(&self, table: &str, col: &str) -> Option<(PairKind, Column)> {
+        let ty = self.col_ty(table, col).0?;
+        if ty.fam != Fam::Timestamp {
+            return None;
+        }
+        let kind = match (ty.len, ty.scale) {
+            (_, Some(300)) => PairKind::Tick,
+            (Some(7), None) => PairKind::Seven,
+            _ => return None,
+        };
+        let column = (Self::base_table(table).to_string(), col.to_lowercase());
+        Some((kind, column))
+    }
+
+    /// What the value `t` of type `ty`, lowered from `e`, holds: `inner` is
+    /// what the expressions inside `e` hold, which an expression that is not
+    /// an explicit conversion and gives a time passes on (COALESCE, CASE and
+    /// ISNULL report one operand's type and may hold another's digits).
+    fn grain_of(&mut self, e: &Expr, t: &Term, ty: Option<Ty>, inner: Grain) -> Grain {
+        let ty = ty.map(|ty| self.clock_ty(t, ty));
+        let predicate = matches!(
+            e,
+            Expr::IsNull(..)
+                | Expr::InList(..)
+                | Expr::InQuery(..)
+                | Expr::Between(..)
+                | Expr::Like(..)
+                | Expr::Exists(..)
+        );
+        let time =
+            !predicate && ty.map_or(true, |t| matches!(t.fam, Fam::Timestamp | Fam::TimestampTz));
+        let explicit = matches!(e, Expr::Cast(..))
+            || matches!(e, Expr::Call(c) if c.name.len() == 1 && matches!(
+                lc(&c.name[0]).as_str(),
+                "convert" | "try_convert" | "try_cast" | "parse" | "try_parse"
+            ));
+        let pass = time && !explicit;
+        // Digits: more than datetime's tick shows.
+        let own_fine = ty
+            .filter(|t| matches!(t.fam, Fam::Timestamp | Fam::TimestampTz) && t.scale.is_none())
+            .and_then(|t| Some((t.fam, t.len?)))
+            .filter(|(_, len)| *len >= 3);
+        let clock = t.is("time") && t.kid(0).and_then(Term::atom) == Some("stmt");
+        let fine = if clock {
+            Some("a SYSDATETIME() value".to_string())
+        } else {
+            own_fine.map(|(f, len)| match f {
+                Fam::TimestampTz => format!("a datetimeoffset({len}) value"),
+                _ => format!("a datetime2({len}) value"),
+            })
+        };
+        let tick_ty = ty.map_or(true, |t| t.scale == Some(300));
+        // A column of a derived table or CTE has no catalog entry: its type
+        // says it is a datetime.
+        let derived = t.is("col")
+            && t.kid(0)
+                .and_then(Term::atom)
+                .is_some_and(|x| x.starts_with("sub:") || x.starts_with("rec:"))
+            && ty.is_some_and(|t| t.scale == Some(300));
+        let (mut tick, mut seven) = (None, None);
+        match self.pair_of(t) {
+            Some((PairKind::Tick, col)) => tick = Some(Source::Column(col)),
+            Some((PairKind::Seven, col)) => seven = Some(col),
+            None => {}
+        }
+        if let Some(col) = derived.then(|| t.kid(1).and_then(Term::atom)).flatten() {
+            tick = Some(Source::Derived(col.to_string()));
+        }
+        // An explicit conversion of the column to datetime2(4) or finer
+        // reads the third of a millisecond.
+        if explicit
+            && ty.is_some_and(|t| {
+                t.fam == Fam::Timestamp && t.scale.is_none() && t.len.is_some_and(|l| l >= 4)
+            })
+        {
+            if let Some(col) = &inner.tick {
+                self.breaks_tick(
+                    col,
+                    "is converted to datetime2 with 4 or more fraction digits".into(),
+                );
+            }
+        }
+        Grain {
+            tick: tick.or_else(|| inner.tick.filter(|_| time && tick_ty)),
+            fine: fine.or_else(|| inner.fine.filter(|_| pass)),
+            seven: seven.or_else(|| inner.seven.filter(|_| pass)),
+            clock: clock || (pass && inner.clock),
+        }
+    }
+
+    /// The values a CASE, COALESCE or the like gives in one place: a
+    /// datetime column beside a finer value widens to it.
+    fn mixes_all(&mut self, values: &[Grain]) {
+        let mut all = Grain::default();
+        for g in values {
+            all.add(g);
+        }
+        self.mixes(&all.clone(), &all, "combined with");
+    }
+
+    fn breaks_tick(&mut self, column: &Source, does: String) {
+        self.breaks.insert(Break::Tick(column.clone(), does));
+    }
+
+    /// Two values compared with, or put in one place of, each other.
+    fn mixes(&mut self, x: &Grain, y: &Grain, verb: &str) {
+        for (p, q) in [(x, y), (y, x)] {
+            if let (Some(col), Some(what)) = (&p.tick, &q.fine) {
+                self.breaks_tick(col, format!("is {verb} {what}"));
+            }
+            if let (Some(col), true) = (&p.seven, q.clock) {
+                self.breaks
+                    .insert(Break::Seven(col.clone(), format!("is {verb}")));
+            }
+        }
+    }
+
+    /// A string literal compared with, or stored in, a datetime column.
+    fn off_tick(&mut self, x: &Grain, e: &Expr, verb: &str) {
+        let (Some(col), Expr::Str(s)) = (&x.tick, e) else {
+            return;
+        };
+        if off_tick_literal(s) {
+            let does = format!("is {verb} the literal '{s}', which is not on a tick");
+            self.breaks_tick(&col.clone(), does);
+        }
+    }
+
+    /// A value with grain `g` and type `ty` stored in `table.col`.
+    fn stored_grain(&mut self, table: &str, col: &str, g: &Grain, v: &Term, ty: Option<Ty>) {
+        if !self.tracks_grain() {
+            return;
+        }
+        match self.pair_column(table, col) {
+            Some((PairKind::Tick, column)) => {
+                let column = Source::Column(column);
+                let by_type = ty
+                    .map(|ty| self.clock_ty(v, ty))
+                    .filter(|t| t.fam == Fam::Timestamp && t.scale.is_none())
+                    .and_then(|t| t.len)
+                    .filter(|len| *len >= 3)
+                    .map(|len| format!("a datetime2({len}) value"));
+                if let Some(what) = g.fine.clone().or(by_type) {
+                    self.breaks_tick(&column, format!("is given {what}"));
+                }
+                if let Some(s) = v.is("str").then(|| v.kid(0)?.atom()).flatten() {
+                    if off_tick_literal(s) {
+                        let does = format!("is given the literal '{s}', which is not on a tick");
+                        self.breaks_tick(&column, does);
+                    }
+                }
+            }
+            Some((PairKind::Seven, column)) => {
+                let target = Grain {
+                    seven: Some(column),
+                    ..Grain::default()
+                };
+                self.mixes(&target, g, "given");
+            }
+            None => {}
+        }
+    }
+
     /// The columns the statement just lowered (to `term`) reads or writes,
     /// against the other side's catalog. Where both catalogs know a column's
     /// type, the pair is judged as the table comparison judges it
@@ -1295,8 +1565,9 @@ impl<'a> Canon<'a> {
     /// `date` one has the same term). A column only one catalog types is
     /// left as it is. A pair equal under ASM-FRACTIONAL-SECONDS (7 digits
     /// against 6) or ASM-DATETIME-TICK (`datetime` against `timestamp(3)`)
-    /// records it. Only T-SQL against PostgreSQL. Clears the columns
-    /// recorded.
+    /// records it. Where the statement itself does what such an assumption
+    /// says no value does (`Break`), the reason is kept for `take_breaks`.
+    /// Only T-SQL against PostgreSQL. Clears the columns recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
         let peer = self.peer?;
@@ -1323,6 +1594,15 @@ impl<'a> Canon<'a> {
             false
         });
         let mut cols = cols.into_inner();
+        let breaks = std::mem::take(&mut self.breaks);
+        for b in &breaks {
+            if let Break::Tick(Source::Column(c), _) | Break::Seven(c, _) = b {
+                cols.insert(c.clone());
+            }
+        }
+        // The columns of the statement that are tick pairs, and 7-digit ones.
+        let mut tick_pairs: BTreeSet<Column> = BTreeSet::new();
+        let mut seven_pairs: BTreeSet<Column> = BTreeSet::new();
         // One lookup for every read of either catalog, so that it is one
         // recorded site.
         let known = |s: &Schema, table: &str| -> Vec<(String, Option<Type>)> {
@@ -1369,6 +1649,16 @@ impl<'a> Canon<'a> {
                 super::table::catalog_type(p, Dialect::Postgres),
             ) {
                 (Some(t), Some(p)) => {
+                    use super::table::Ty as T;
+                    match (&t, &p) {
+                        (T::DateTime, T::Timestamp(3)) => {
+                            tick_pairs.insert((table.clone(), col.clone()));
+                        }
+                        (T::DateTime2(7), T::Timestamp(6)) => {
+                            seven_pairs.insert((table.clone(), col.clone()));
+                        }
+                        _ => {}
+                    }
                     let pair = super::table::column_types(&t, &p);
                     match pair.diff {
                         Some(d) => d.replace("{T}", "SQL Server").replace("{P}", "PostgreSQL"),
@@ -1407,6 +1697,34 @@ impl<'a> Canon<'a> {
                 text(t),
                 text(p)
             ));
+        }
+        for b in breaks {
+            match b {
+                Break::Tick(source, does) => {
+                    let what = match &source {
+                        Source::Column(c) if tick_pairs.contains(c) => {
+                            format!("column {}.{}", c.0, c.1)
+                        }
+                        // A statement on no tick pair has no datetime column
+                        // that was read through the subquery.
+                        Source::Derived(c) if !tick_pairs.is_empty() => {
+                            format!("column {c} of a subquery or CTE")
+                        }
+                        _ => continue,
+                    };
+                    self.broken.insert(format!(
+                        "{what} (datetime in SQL Server, timestamp(3) in PostgreSQL) {does}: SQL Server keeps the column's 1/300 s ticks where PostgreSQL keeps milliseconds, so ASM-DATETIME-TICK does not hold here"
+                    ));
+                }
+                Break::Seven(c, does) => {
+                    if seven_pairs.contains(&c) {
+                        self.broken.insert(format!(
+                            "column {}.{} (datetime2(7) in SQL Server, timestamp(6) in PostgreSQL) {does} a SYSDATETIME() value, whose 7th fraction digit PostgreSQL does not keep, so ASM-FRACTIONAL-SECONDS does not hold here",
+                            c.0, c.1
+                        ));
+                    }
+                }
+            }
         }
         (!reasons.is_empty()).then(|| reasons.join("; "))
     }
@@ -1692,6 +2010,8 @@ impl<'a> Canon<'a> {
     /// goes through `conv` and is not compared across dialects.
     fn conv_col(&mut self, table: &str, col: &str, v: (Term, Option<Ty>)) -> (Term, Option<Ty>) {
         let (cty, _) = self.col_ty(table, col);
+        let g = self.last.clone();
+        self.stored_grain(table, col, &g, &v.0, v.1);
         if let (Some(d), Some(s)) = (cty, v.0.is("str").then(|| v.0.kid(0)).flatten()) {
             let target = self
                 .schema
@@ -1732,6 +2052,20 @@ impl<'a> Canon<'a> {
         v: (Term, Option<Ty>),
         var: bool,
     ) -> (Term, Option<Ty>) {
+        // A datetime column put into a finer place keeps the third of a
+        // millisecond that PostgreSQL's copy does not have.
+        if self.tracks_grain()
+            && dst.is_some_and(|d| {
+                d.fam == Fam::Timestamp && d.scale.is_none() && d.len.is_some_and(|l| l >= 4)
+            })
+        {
+            if let Some((PairKind::Tick, col)) = self.pair_of(&v.0) {
+                self.breaks_tick(
+                    &Source::Column(col),
+                    "is stored in a place with 4 or more fraction digits".into(),
+                );
+            }
+        }
         let Some(d) = dst else {
             if !matches!(v.0.head(), "null") {
                 self.assume_store(asm::UNTYPED_STORE);
@@ -2055,6 +2389,20 @@ impl<'a> Canon<'a> {
     // ---- expressions ----------------------------------------------------
 
     pub fn expr(&mut self, e: &Expr) -> R<(Term, Option<Ty>)> {
+        if !self.tracks_grain() {
+            return self.expr_ordered(e);
+        }
+        let outer = std::mem::take(&mut self.grain);
+        let r = self.expr_ordered(e);
+        let inner = std::mem::replace(&mut self.grain, outer);
+        let (t, ty) = r?;
+        let g = self.grain_of(e, &t, ty, inner);
+        self.grain.add(&g);
+        self.last = g;
+        Ok((t, ty))
+    }
+
+    fn expr_ordered(&mut self, e: &Expr) -> R<(Term, Option<Ty>)> {
         // The optimizer orders the terms of a WHERE, ON or HAVING predicate,
         // not the AND inside a CASE, an IIF or another call's argument, or
         // the select list of a query nested in it: those run in source order
@@ -2219,6 +2567,10 @@ impl<'a> Canon<'a> {
             }
             Expr::InList(x, list, neg) => {
                 let (t, ty) = self.expr(x)?;
+                let xg = std::mem::take(&mut self.last);
+                for l in list {
+                    self.off_tick(&xg, l, "compared with");
+                }
                 let mut items = Vec::new();
                 let mut item_tys = Vec::new();
                 let (mut string, mut known) = (ty.is_some_and(|t| t.is_string()), ty.is_some());
@@ -2232,6 +2584,8 @@ impl<'a> Canon<'a> {
                         continue;
                     }
                     let (it, ity) = self.expr(l)?;
+                    let lg = std::mem::take(&mut self.last);
+                    self.mixes(&xg, &lg, "compared with");
                     item_tys.push(ity);
                     string |= ity.is_some_and(|t| t.is_string());
                     known |= ity.is_some();
@@ -2272,7 +2626,13 @@ impl<'a> Canon<'a> {
             }
             Expr::InQuery(x, q, neg) => {
                 let (t, ty) = self.expr(x)?;
+                let xg = std::mem::take(&mut self.last);
+                let before = std::mem::take(&mut self.grain);
                 let q = self.query(q, QCtx::Scalar)?;
+                // Anything the subquery holds, its column among it.
+                let qg = std::mem::replace(&mut self.grain, before);
+                self.mixes(&xg, &qg, "compared with");
+                self.grain.add(&qg);
                 let mut kids = vec![t, q.0, a(neg.to_string())];
                 // The subquery's column type is not tracked, so only a known
                 // non-string operand avoids the collation.
@@ -2285,6 +2645,7 @@ impl<'a> Canon<'a> {
             }
             Expr::Between(x, lo, hi, neg) => {
                 let (t, ty) = self.expr(x)?;
+                let xg = std::mem::take(&mut self.last);
                 // String literal bounds convert to the type of a non-string operand.
                 let target = ty
                     .is_some_and(|t| !t.is_string())
@@ -2295,8 +2656,15 @@ impl<'a> Canon<'a> {
                         _ => c.expr(e)?,
                     })
                 };
+                self.off_tick(&xg, lo, "compared with");
+                self.off_tick(&xg, hi, "compared with");
+                self.last = Grain::default();
                 let (lo, lty) = bound(lo, self)?;
+                let log = std::mem::take(&mut self.last);
                 let (hi, hty) = bound(hi, self)?;
+                let hig = std::mem::take(&mut self.last);
+                self.mixes(&xg, &log, "compared with");
+                self.mixes(&xg, &hig, "compared with");
                 // A boolean between numbers (or a number between booleans).
                 let tys = [ty, lty, hty];
                 let numeric = |t: &Option<Ty>| t.is_some_and(|t| t.is_numeric());
@@ -2485,9 +2853,12 @@ impl<'a> Canon<'a> {
             }
             Expr::Case(op, whens, els) => {
                 let mut kids = Vec::new();
+                let mut operand = Grain::default();
+                let mut branches: Vec<Grain> = Vec::new();
                 match op {
                     Some(o) => {
                         let (t, ty) = self.expr(o)?;
+                        operand = std::mem::take(&mut self.last);
                         if ty.is_some_and(|t| t.compares_per_dialect()) {
                             kids.push(self.geog_cmp());
                         } else if ty.map_or(true, |t| t.is_string()) {
@@ -2502,17 +2873,24 @@ impl<'a> Canon<'a> {
                 let mut vals = Vec::new();
                 for (w, t) in whens {
                     conds.push(if op.is_some() {
-                        self.expr(w)?.0
+                        let c = self.expr(w)?.0;
+                        let wg = std::mem::take(&mut self.last);
+                        self.mixes(&operand, &wg, "compared with");
+                        self.off_tick(&operand, w, "compared with");
+                        c
                     } else {
                         self.cond(w)?.0
                     });
                     let (t, tty) = self.expr(t)?;
+                    branches.push(std::mem::take(&mut self.last));
                     ty = ty.or(tty);
                     vals.push((t, tty));
                 }
                 if let Some(e) = els {
                     vals.push(self.expr(e)?);
+                    branches.push(std::mem::take(&mut self.last));
                 }
+                self.mixes_all(&branches);
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
@@ -3405,6 +3783,7 @@ impl<'a> Canon<'a> {
             ));
         }
         let mut args = Vec::new();
+        let mut grains = Vec::new();
         for (k, x) in c.args.iter().enumerate() {
             // A date part is a word, never a column, even where the FROM
             // table has a column named `minute`.
@@ -3417,6 +3796,15 @@ impl<'a> Canon<'a> {
                 }
             }
             args.push(self.expr(x)?);
+            grains.push(std::mem::take(&mut self.last));
+        }
+        if d == Dialect::Tsql
+            && matches!(
+                name.as_str(),
+                "coalesce" | "isnull" | "nullif" | "greatest" | "least"
+            )
+        {
+            self.mixes_all(&grains);
         }
         // SQL Server refuses text and ntext in most built-ins (Msg 8116,
         // NULLIF Msg 402); these take them.
@@ -4678,8 +5066,15 @@ impl<'a> Canon<'a> {
             return Ok((n(&head, parts), Some(Ty::of(Fam::Bool))));
         }
         let (mut lt, mut lty) = self.expr(l)?;
+        let lg = std::mem::take(&mut self.last);
         let (mut rt, mut rty) = self.expr(r)?;
+        let rg = std::mem::take(&mut self.last);
         let cmp_op = matches!(op, "=" | "<>" | "<" | ">" | "<=" | ">=");
+        if cmp_op && self.tracks_grain() {
+            self.mixes(&lg, &rg, "compared with");
+            self.off_tick(&lg, r, "compared with");
+            self.off_tick(&rg, l, "compared with");
+        }
         if cmp_op {
             // A string literal against a value of another type converts to
             // that type: it compares as a value, not under a collation.
@@ -7537,6 +7932,7 @@ impl<'a> Canon<'a> {
                     .zip(items)
                     .map(|(c, (v, vty))| {
                         let (cty, _) = self.col_ty(table, c);
+                        self.stored_grain(table, c, &Grain::default(), &v, vty);
                         n("kv", vec![a(c.clone()), self.conv(&cty, (v, vty)).0])
                     })
                     .collect();
@@ -8753,6 +9149,10 @@ pub struct Item {
     /// Why the columns it reads or writes do not let it be shown equivalent
     /// (`Canon::column_pairs`).
     pub columns: Option<String>,
+    /// The part of `columns` that says the statement visibly breaks a column
+    /// pair's assumption (`Canon::take_breaks`); also said where the terms
+    /// already differ.
+    pub breaks: Option<String>,
     /// Tables the statement names: (key, schema as written when it is the
     /// default one: "", "dbo" or "public"; `None` for an explicit schema).
     pub names: Vec<(String, Option<String>)>,
@@ -8773,6 +9173,9 @@ impl Item {
         }
         if self.err.is_none() {
             self.err = other.err;
+        }
+        if self.breaks.is_none() {
+            self.breaks = other.breaks;
         }
         if self.columns.is_none() {
             self.columns = other.columns;
