@@ -553,3 +553,119 @@ fn a_wider_column_names_the_range_assumption() {
         assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
     }
 }
+
+/// `q` in both dialects, the same text but for the schema.
+fn both(q: &str) -> (String, String) {
+    (q.replace("{S}", "dbo."), q.replace("{S}", ""))
+}
+
+/// Issue #541: what is computed from an integer column overflows, or has no
+/// operator, at the width of its type, which is wider in PostgreSQL.
+#[test]
+fn computing_with_a_wider_integer_column_is_not_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    for q in [
+        "SELECT Mix + 1 AS x FROM {S}M;",
+        "SELECT 1 + Mix AS x FROM {S}M;",
+        "SELECT Mix - N AS x FROM {S}M;",
+        "SELECT Mix * Mix AS x FROM {S}M;",
+        "SELECT -Mix AS x FROM {S}M;",
+        "SELECT Mix / -1 AS x FROM {S}M;",
+        "SELECT Mix / N AS x FROM {S}M;",
+        "SELECT Mix % N AS x FROM {S}M;",
+        "SELECT Mix / 2 * 3 AS x FROM {S}M;",
+        "SELECT Id FROM {S}M WHERE Mix + 1 > 0;",
+        "SELECT CASE WHEN Id = 1 THEN Mix ELSE 0 END + 1 AS x FROM {S}M;",
+        "SELECT COALESCE(Mix, 0) * 3 AS x FROM {S}M;",
+        "SELECT MAX(Mix) + 1 AS x FROM {S}M;",
+        "SELECT (SELECT Mix FROM {S}M WHERE Id = 1) + 1 AS x;",
+        "SELECT d.x + 1 AS y FROM (SELECT Mix AS x FROM {S}M) AS d;",
+        "WITH c AS (SELECT Mix FROM {S}M) SELECT Mix + 1 AS y FROM c;",
+        "UPDATE {S}M SET Mix = Mix + 1;",
+        "DELETE FROM {S}M WHERE Mix * 2 > 10;",
+    ] {
+        let (a, b) = both(q);
+        // The catalog reads T-SQL `int` as `integer`, and says so.
+        not_proven("integer", "bigint", &a, &b);
+        // The same type on both sides computes alike, as before.
+        shown_same_as_before("int", "integer", &a, &b);
+        shown_same_as_before("bigint", "bigint", &a, &b);
+    }
+    for q in [
+        "SELECT Mix + Mix AS x FROM {S}M;",
+        "SELECT Mix * Mix AS x FROM {S}M;",
+        "SELECT -Mix AS x FROM {S}M;",
+    ] {
+        let (a, b) = both(q);
+        not_proven("smallint", "integer", &a, &b);
+    }
+}
+
+/// Where the column's own type shows in no result, the statement is judged
+/// as before: it is carried, compared, or computed in the same type on both
+/// sides (a `smallint` or `tinyint` beside an int is computed in int).
+#[test]
+fn a_wider_integer_column_that_is_only_carried_or_compared_is_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    for (ms, pg) in [("int", "bigint"), ("tinyint", "smallint")] {
+        for q in [
+            "SELECT Mix FROM {S}M;",
+            "SELECT Id FROM {S}M WHERE Mix IS NOT NULL AND Mix = N;",
+            "SELECT Id FROM {S}M WHERE Mix = 3000000000 OR Mix IN (1, N);",
+            "SELECT Id FROM {S}M WHERE Mix BETWEEN 1 AND N + 1;",
+            "SELECT COALESCE(Mix, 0) AS x, MAX(Mix) AS y FROM {S}M GROUP BY Mix;",
+            "SELECT COUNT(Mix) AS n FROM {S}M;",
+            "SELECT N + 1 AS x, Mix FROM {S}M;",
+            "UPDATE {S}M SET Mix = NULL WHERE Mix = 1;",
+        ] {
+            let (a, b) = both(q);
+            shown_equal(ms, pg, &a, &b);
+        }
+    }
+    let (a, b) = both("SELECT Mix / 2 AS x, Mix % 10 AS y FROM {S}M;");
+    shown_equal("int", "bigint", &a, &b);
+    for q in [
+        "SELECT Mix + 1 AS x FROM {S}M;",
+        "SELECT Mix * N AS x FROM {S}M;",
+    ] {
+        let (a, b) = both(q);
+        shown_equal("tinyint", "smallint", &a, &b);
+        shown_equal("smallint", "integer", &a, &b);
+    }
+}
+
+/// PostgreSQL computes with `numeric` and strings alike whatever precision
+/// or length the column declares.
+#[test]
+fn a_longer_string_or_a_larger_numeric_computes_alike() {
+    let _ci = ci_collation_scope(true);
+    shown_equal(
+        "decimal(10, 2)",
+        "numeric(12, 2)",
+        "SELECT Mix + 1 AS x FROM dbo.M;",
+        "SELECT Mix + 1 AS x FROM M;",
+    );
+    shown_equal(
+        "varchar(5)",
+        "varchar(10)",
+        "SELECT Mix + 'abcdefgh' AS x FROM dbo.M;",
+        "SELECT Mix || 'abcdefgh' AS x FROM M;",
+    );
+}
+
+/// Whether a statement over matching types is shown equal is not this
+/// check's business; it only must not name the column types.
+#[track_caller]
+fn shown_same_as_before(ms: &str, pg: &str, a: &str, b: &str) {
+    let r = run(ms, pg, a, b);
+    let said: Vec<String> = r
+        .findings
+        .iter()
+        .map(|f| f.witness.clone())
+        .chain(r.unknown_reasons.iter().cloned())
+        .collect();
+    assert!(
+        !said.iter().any(|s| s.contains("computes with it")),
+        "{ms}/{pg}: {said:?}\n  {a}\n  {b}"
+    );
+}

@@ -1303,7 +1303,7 @@ impl<'a> Canon<'a> {
 
     /// Catalog name of a table key: without its occurrence number and schema
     /// (the catalog is keyed by table name).
-    fn base_table(t: &str) -> &str {
+    pub(super) fn base_table(t: &str) -> &str {
         let t = t.split('#').next().unwrap_or(t);
         if t.starts_with('"') {
             return t;
@@ -1568,7 +1568,9 @@ impl<'a> Canon<'a> {
     /// records it, and so does a pair where one column accepts values the
     /// other rejects (ASM-COLUMN-RANGE). Where the statement itself does what
     /// a time assumption says no value does (`Break`), the reason is kept for
-    /// `take_breaks`. Only T-SQL against PostgreSQL. Clears the columns
+    /// `take_breaks`. A statement that computes with an integer column
+    /// PostgreSQL holds in a wider type is not shown equivalent either
+    /// (`int_width`). Only T-SQL against PostgreSQL. Clears the columns
     /// recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
@@ -1631,6 +1633,9 @@ impl<'a> Canon<'a> {
         type Decls = BTreeMap<String, Option<Type>>;
         let mut read: BTreeMap<String, (Decls, Decls)> = BTreeMap::new();
         let mut reasons = Vec::new();
+        // The integer columns, and the words for each pair's types.
+        let mut widths = super::int_width::Widths::new();
+        let mut typed: BTreeMap<super::int_width::Column, String> = BTreeMap::new();
         for (table, col) in &cols {
             let (ours, others) = read.entry(table.clone()).or_insert_with(|| {
                 (
@@ -1643,6 +1648,21 @@ impl<'a> Canon<'a> {
                 continue;
             };
             let (t, p) = if tsql { (own, theirs) } else { (theirs, own) };
+            let text = |t: &Type| {
+                let name = t.name.to_lowercase();
+                if t.args.is_empty() {
+                    name
+                } else {
+                    format!("{name}({})", t.args.join(", ").to_lowercase())
+                }
+            };
+            let described = || {
+                format!(
+                    "column {table}.{col} is {} in SQL Server and {} in PostgreSQL",
+                    text(t),
+                    text(p)
+                )
+            };
             if super::table::unread_pair(t, p) {
                 continue;
             }
@@ -1652,6 +1672,15 @@ impl<'a> Canon<'a> {
             ) {
                 (Some(t), Some(p)) => {
                     use super::table::Ty as T;
+                    let bits = |t: &T| match t {
+                        T::TinyInt => Some(8),
+                        T::Int(bits) => Some(u32::from(*bits)),
+                        _ => None,
+                    };
+                    if let (Some(x), Some(y)) = (bits(&t), bits(&p)) {
+                        widths.insert((table.clone(), col.clone()), (x, y));
+                        typed.insert((table.clone(), col.clone()), described());
+                    }
                     match (&t, &p) {
                         (T::DateTime, T::Timestamp(3)) => {
                             tick_pairs.insert((table.clone(), col.clone()));
@@ -1694,19 +1723,14 @@ impl<'a> Canon<'a> {
                 }
                 _ => "these column types are not compared".into(),
             };
-            let text = |t: &Type| {
-                let name = t.name.to_lowercase();
-                if t.args.is_empty() {
-                    name
-                } else {
-                    format!("{name}({})", t.args.join(", ").to_lowercase())
-                }
-            };
-            reasons.push(format!(
-                "column {table}.{col} is {} in SQL Server and {} in PostgreSQL: {why}",
-                text(t),
-                text(p)
-            ));
+            reasons.push(format!("{}: {why}", described()));
+        }
+        if let Some((column, used)) = super::int_width::computed(term, &widths) {
+            if let Some(described) = typed.get(&column) {
+                reasons.push(format!(
+                    "{described}: the statement computes with it ({used}), where PostgreSQL's wider type may give another result (SQL Server overflows first) or no operator at all"
+                ));
+            }
         }
         for b in breaks {
             match b {

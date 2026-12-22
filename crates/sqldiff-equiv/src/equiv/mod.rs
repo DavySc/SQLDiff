@@ -21,6 +21,7 @@ pub mod geography;
 mod geography_area;
 pub mod goto;
 pub mod identity;
+mod int_width;
 mod known_bytes;
 pub mod like;
 pub mod literal;
