@@ -401,6 +401,89 @@ fn a_random_number_scaled_to_an_integer() {
     }
 }
 
+/// ORDER BY NEWID() against ORDER BY gen_random_uuid(): a fresh value per
+/// row on both sides, so the same random order under `ASM-RANDOM-FRESH`,
+/// although a uniqueidentifier and a uuid order differently
+/// (eval/builtins/2026-12-22-order-by-newid). Only the call itself as the
+/// key: in the other direction, behind a cast, or against another random
+/// function the two sorts stay apart.
+#[test]
+fn a_sort_by_a_fresh_uuid_is_the_same_random_order() {
+    let seen = |a: &str, b: &str| {
+        (
+            format!("  SET XACT_ABORT ON;\n  {a};\n  UPDATE dbo.t SET v = @n WHERE id = @id;"),
+            format!("  {b};\n  UPDATE t SET v = v_n WHERE id = p_id;"),
+        )
+    };
+    for (a, b) in [
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY NEWID())",
+            "v_n := (SELECT v FROM t ORDER BY gen_random_uuid() LIMIT 1)",
+        ),
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t WHERE id > @id ORDER BY NEWID() DESC)",
+            "v_n := (SELECT v FROM t WHERE id > p_id ORDER BY gen_random_uuid() DESC LIMIT 1)",
+        ),
+    ] {
+        let (a, b) = seen(a, b);
+        let r = equal(&a, &b);
+        assert!(ids(&r).contains(&"ASM-RANDOM-FRESH"), "{:?}", ids(&r));
+    }
+    for (a, b) in [
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY NEWID())",
+            "v_n := (SELECT v FROM t ORDER BY gen_random_uuid() DESC LIMIT 1)",
+        ),
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY NEWID())",
+            "v_n := (SELECT v FROM t ORDER BY random() LIMIT 1)",
+        ),
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY NEWID())",
+            "v_n := (SELECT v FROM t ORDER BY gen_random_uuid(), v LIMIT 1)",
+        ),
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY CAST(NEWID() AS uniqueidentifier))",
+            "v_n := (SELECT v FROM t ORDER BY CAST(gen_random_uuid() AS uuid) LIMIT 1)",
+        ),
+        (
+            "SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY NEWID())",
+            "v_n := (SELECT v FROM t ORDER BY id LIMIT 1)",
+        ),
+    ] {
+        let (a, b) = seen(a, b);
+        not_equal(&a, &b);
+    }
+    // Another call without arguments is not a fresh value: a user function
+    // that returns a string sorts by each side's collation.
+    let fa = "CREATE FUNCTION dbo.f() RETURNS nvarchar(20) AS BEGIN RETURN N'a'; END;";
+    let fb =
+        "CREATE FUNCTION f() RETURNS varchar(20) LANGUAGE sql AS $$ SELECT 'a'::varchar(20) $$;";
+    let opts = Options {
+        catalog_a: vec![Artifact::new(
+            "ca.sql",
+            Dialect::Tsql,
+            format!("{CATALOG_T}\nGO\n{fa}"),
+        )],
+        catalog_b: vec![Artifact::new(
+            "cb.sql",
+            Dialect::Postgres,
+            format!("{CATALOG_P}\n{fb}"),
+        )],
+        ..Options::default()
+    };
+    let r = diff(
+        &Artifact::new("a.sql", Dialect::Tsql, "CREATE PROCEDURE dbo.p @id int\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @n int;\n  SET @n = (SELECT TOP 1 v FROM dbo.t ORDER BY dbo.f(), id);\n  UPDATE dbo.t SET v = @n WHERE id = @id;\nEND\n"),
+        &Artifact::new("b.sql", Dialect::Postgres, "CREATE OR REPLACE PROCEDURE p(p_id integer)\nLANGUAGE plpgsql\nAS $$\nDECLARE\n  v_n integer;\nBEGIN\n  v_n := (SELECT v FROM t ORDER BY f(), id LIMIT 1);\n  UPDATE t SET v = v_n WHERE id = p_id;\nEND;\n$$;\n"),
+        &opts,
+    );
+    assert!(
+        !matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions),
+        "{:?}",
+        ids(&r)
+    );
+}
+
 /// A string literal compared with a date/time variable converts to the
 /// variable's declared type, as it does against a column of that type
 /// (SQL Server 2022 and PostgreSQL 18 both read '20220101' as that day).

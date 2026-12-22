@@ -947,9 +947,9 @@ sites = ["sqldiff-draft/src/tsql.rs", "sqldiff-equiv/src/equiv/ddl.rs"]
 
 [[assumption]]
 id = "ASM-RANDOM-FRESH"
-statement = "NEWID() and gen_random_uuid() are the same, and RAND() and random() (both without a seed) are the same: each evaluation draws a fresh value from the same range, and a RAND() is compared only in a statement that evaluates it once."
+statement = "NEWID() and gen_random_uuid() are the same, and RAND() and random() (both without a seed) are the same: each evaluation draws a fresh value from the same range, and a RAND() is compared only in a statement that evaluates it once. Rows sorted by ORDER BY NEWID() and by ORDER BY gen_random_uuid() come in the same random order, although the two engines order a uniqueidentifier and a uuid differently."
 discharge = "nothing"
-fact = "The vendor documentation of NEWID() and RAND() (SQL Server 2022) and of gen_random_uuid() and random() (PostgreSQL 18): each call returns a new random value of the same type and range."
+fact = "The vendor documentation of NEWID() and RAND() (SQL Server 2022) and of gen_random_uuid() and random() (PostgreSQL 18): each call returns a new random value of the same type and range. In ORDER BY each is evaluated once per row (SQL Server 2022 and PostgreSQL 18), so the sort key is a fresh value per row and the order is a uniformly random one on both."
 sites = ["sqldiff-equiv/src/equiv/canon.rs"]
 
 [[assumption]]
