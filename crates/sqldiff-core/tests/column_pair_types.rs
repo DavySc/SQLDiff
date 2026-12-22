@@ -374,3 +374,182 @@ fn datetime_against_timestamp_3_names_the_assumption() {
     );
     assert!(!named(&r), "{:?}", r.assumptions);
 }
+
+/// Issue #536: a `datetime2(7)` or `time(7)` parameter or return value is a
+/// 6-digit one in PostgreSQL, so it names ASM-FRACTIONAL-SECONDS in a
+/// conversion check and is not shown equal in a diff. A column pair is not
+/// what says so: the statements touch no such column.
+#[test]
+fn seven_digit_parameters_and_returns() {
+    let proc = |t: &str, body: &str| {
+        format!("CREATE PROCEDURE dbo.p @p {t}\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  {body}\nEND\n")
+    };
+    let pg = |t: &str, body: &str| {
+        format!("CREATE PROCEDURE p(p_p {t}) LANGUAGE plpgsql AS $$\nBEGIN\n  {body}\nEND;\n$$;\n")
+    };
+    let at =
+        |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('milliseconds', CAST({v} AS timestamp)))");
+    let datediff = format!(
+        "UPDATE M SET N = CAST(({} - {}) * 1000 AS integer);",
+        at("T"),
+        at("p_p")
+    );
+    let cases = [
+        (
+            "datetime2(7)",
+            "timestamp",
+            "UPDATE dbo.M SET N = DATEDIFF(ms, @p, T);",
+            datediff.as_str(),
+        ),
+        (
+            "datetime2",
+            "timestamp(6)",
+            "DELETE FROM dbo.M WHERE T < @p;",
+            "DELETE FROM M WHERE T < p_p;",
+        ),
+    ];
+    for (ms_ty, pg_ty, a, b) in cases {
+        let (a, b) = (proc(ms_ty, a), pg(pg_ty, b));
+        {
+            let _ci = ci_collation_scope(true);
+            let r = shown_equal("int", "integer", &a, &b);
+            assert!(
+                r.assumptions
+                    .iter()
+                    .any(|a| a.id == "ASM-FRACTIONAL-SECONDS"),
+                "{a}: {:?}",
+                r.assumptions
+            );
+        }
+        assert!(!equal(&run("int", "integer", &a, &b)), "{a}");
+    }
+    // 6 digits or fewer: nothing to assume.
+    let _ci = ci_collation_scope(true);
+    let r = shown_equal(
+        "int",
+        "integer",
+        &proc("datetime2(6)", "DELETE FROM dbo.M WHERE T < @p;"),
+        &pg("timestamp(6)", "DELETE FROM M WHERE T < p_p;"),
+    );
+    assert!(
+        r.assumptions
+            .iter()
+            .all(|a| a.id != "ASM-FRACTIONAL-SECONDS"),
+        "{:?}",
+        r.assumptions
+    );
+    // The return type of a function.
+    let a = "CREATE FUNCTION dbo.f (@d date) RETURNS datetime2(7) AS\nBEGIN\n  RETURN CAST(@d AS datetime2(7));\nEND\n";
+    let b = "CREATE FUNCTION f(p_d date) RETURNS timestamp LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN CAST(p_d AS timestamp);\nEND;\n$$;\n";
+    let r = shown_equal("int", "integer", a, b);
+    assert!(
+        r.assumptions
+            .iter()
+            .any(|a| a.id == "ASM-FRACTIONAL-SECONDS"),
+        "{:?}",
+        r.assumptions
+    );
+}
+
+/// The finding lines of `r` that name a column the catalogs type differently,
+/// as (A line, witness).
+fn column_findings(r: &Report) -> Vec<(usize, String)> {
+    r.findings
+        .iter()
+        .filter(|f| f.witness.contains("in SQL Server and"))
+        .map(|f| (f.a.as_ref().map_or(0, |a| a.start_line), f.witness.clone()))
+        .collect()
+}
+
+/// Issue #535 item 7: a column one statement (or IF condition) of a unit
+/// reads is not held against the next one, whether the first one was read or
+/// not: `Canon::reset` starts each item with none.
+#[test]
+fn a_column_is_held_against_the_statement_that_touches_it_only() {
+    let _ci = ci_collation_scope(true);
+    let cases = [
+        // A statement, then one on matched columns.
+        (
+            "SELECT Mix FROM dbo.M;\nSELECT Id, N FROM dbo.M;\n",
+            "SELECT Mix FROM M;\nSELECT Id, N FROM M;\n",
+            1,
+            true,
+        ),
+        // A statement the engine does not read (it is compared as its
+        // tokens), after it read the column.
+        (
+            "SELECT Id FROM dbo.M WHERE Mix IS NULL AND dbo.f(N) = 1;\nSELECT Id, N FROM dbo.M;\n",
+            "SELECT Id FROM M WHERE Mix IS NULL AND f(N) = 1;\nSELECT Id, N FROM M;\n",
+            1,
+            // Not proven for the call: no column reason is written.
+            false,
+        ),
+        // An IF condition (`ctl_item`).
+        (
+            "CREATE PROCEDURE dbo.p\nAS\nBEGIN\n  SET NOCOUNT ON;\n  IF EXISTS (SELECT 1 FROM dbo.M WHERE Mix IS NULL)\n    SELECT Id, N FROM dbo.M;\nEND\n",
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nBEGIN\n  IF EXISTS (SELECT 1 FROM M WHERE Mix IS NULL) THEN\n    PERFORM Id, N FROM M;\n  END IF;\nEND;\n$$;\n",
+            5,
+            true,
+        ),
+    ];
+    for (a, b, line, named) in cases {
+        let r = run("datetime", "date", a, b);
+        assert!(!equal(&r), "{a}");
+        let found = column_findings(&r);
+        for (at, w) in &found {
+            assert_eq!(*at, line, "{a}: {w}");
+        }
+        assert_eq!(!found.is_empty(), named, "{a}: {:?}", r.findings);
+    }
+}
+
+/// The predicate of a filtered unique index is compared by `same_stmt_in`,
+/// which checks the columns too.
+#[test]
+fn an_index_predicate_reading_the_column_is_not_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    let a = "CREATE UNIQUE INDEX ix ON dbo.M (N) WHERE Mix IS NOT NULL;";
+    let b = "CREATE UNIQUE INDEX ix ON M (N) NULLS NOT DISTINCT WHERE Mix IS NOT NULL;";
+    shown_equal("date", "date", a, b);
+    not_proven("datetime", "date", a, b);
+}
+
+/// Issue #535 item 3: where one column accepts values the other rejects,
+/// reading it rests on the stored values staying within both types
+/// (ASM-COLUMN-RANGE), as the table comparison says of the pair.
+#[test]
+fn a_wider_column_names_the_range_assumption() {
+    let _ci = ci_collation_scope(true);
+    let named = |r: &Report| r.assumptions.iter().any(|a| a.id == "ASM-COLUMN-RANGE");
+    for (ms, pg) in [
+        ("int", "bigint"),
+        ("tinyint", "smallint"),
+        ("varchar(5)", "varchar(10)"),
+        ("decimal(10, 2)", "numeric(12, 2)"),
+        ("money", "numeric(19, 4)"),
+        ("date", "date"),
+    ] {
+        for (a, b) in [
+            SELECT,
+            (
+                "SELECT Id FROM dbo.M WHERE Mix IS NULL;",
+                "SELECT Id FROM M WHERE Mix IS NULL;",
+            ),
+            (
+                "UPDATE dbo.M SET Mix = NULL WHERE Id = 1;",
+                "UPDATE M SET Mix = NULL WHERE Id = 1;",
+            ),
+        ] {
+            let r = shown_equal(ms, pg, a, b);
+            assert!(named(&r), "{ms}/{pg} {a}: {:?}", r.assumptions);
+        }
+        // A statement that does not touch the column does not rest on it.
+        let r = shown_equal(ms, pg, "SELECT Id, N FROM dbo.M;", "SELECT Id, N FROM M;");
+        assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
+    }
+    // Columns that store the same values: nothing to assume.
+    for (ms, pg) in [("int", "integer"), ("varchar(5)", "varchar(5)")] {
+        let r = shown_equal(ms, pg, SELECT.0, SELECT.1);
+        assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
+    }
+}

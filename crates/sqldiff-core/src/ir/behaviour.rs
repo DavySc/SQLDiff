@@ -2265,10 +2265,12 @@ impl<'x, 'a> Collector<'x, 'a> {
     }
 
     /// The (rule, anchor) of every divergence between any pair of outcomes
-    /// of the two sides under the scenarios, leaving out a read capped by
-    /// [`ReadPairing`]: only [`Self::persists`] reads this, to drop an
-    /// assumption from a finding, and such a pair shows nothing about that,
-    /// so the finding keeps the assumption.
+    /// of the two sides under the scenarios, leaving out what a pair would
+    /// show only under a [`Cap`] (a read capped by [`ReadPairing`], or a
+    /// divergence of a pair where side B stopped at a placeholder that
+    /// [`Self::seen_before_stop`] does not lift): only [`Self::persists`]
+    /// reads this, to drop an assumption from a finding, and such a pair shows
+    /// nothing about that, so the finding keeps the assumption.
     fn divergences_of(&self, sc: &Kind, scen_a: &Scenario, scen_b: &Scenario) -> Divergences {
         let (pa, pb) = self.outcomes(sc, scen_a, scen_b);
         let (ps, exact) = pairs(&pa, &pb);
@@ -2276,6 +2278,8 @@ impl<'x, 'a> Collector<'x, 'a> {
         let rb: Vec<Reads> = pb.iter().map(|o| reads(&self.sb, o)).collect();
         // Made at the first read only one side of a pair makes.
         let pairing = OnceCell::new();
+        // Once per outcome of B, not once per pair.
+        let stops: Vec<Option<(NodeId, usize)>> = pb.iter().map(|o| self.stop(o)).collect();
         let mut out = BTreeSet::new();
         for &(i, j) in &ps {
             if !self.spend() {
@@ -2298,7 +2302,10 @@ impl<'x, 'a> Collector<'x, 'a> {
                 &self.al,
                 (!exact).then_some(&unpaired as Unpaired),
             ) {
-                if x.unpaired.is_none() {
+                let stopped = stops[j].is_some_and(|at| {
+                    !self.seen_before_stop((x.rule, &x.anchor), at, &pb[j], &ra[i], &rb[j])
+                });
+                if x.unpaired.is_none() && !stopped {
                     out.insert((x.rule, x.anchor));
                 }
             }
@@ -2318,8 +2325,16 @@ impl<'x, 'a> Collector<'x, 'a> {
 
     /// Whether a divergence was observed before side B reached its
     /// placeholder, so that the placeholder cannot be its cause: a
-    /// temporary table that both sides read, in different states, at a
-    /// statement B ran first.
+    /// temporary table that both sides read, at a statement B ran first,
+    /// where the state B saw there is one A never sees.
+    ///
+    /// An outcome holds the states its reads saw, not their order. So B must
+    /// have seen one state only for that read over its whole path: where the
+    /// statement runs again after the placeholder (a loop around a caught
+    /// raise) and sees another state, which state was read first is not
+    /// known, and the pair stays capped. A state A sees too (on any of its
+    /// visits) caps it likewise: the difference may then be one of a later
+    /// visit that B did not make, or made only past the placeholder.
     fn seen_before_stop(
         &self,
         (rule, anchor): (&str, &str),
@@ -2337,14 +2352,21 @@ impl<'x, 'a> Collector<'x, 'a> {
             .copied()
             .take_while(|&n| n != stop)
             .collect();
-        ra.symmetric_difference(rb)
-            .filter(|(k, _, _)| k == anchor)
-            .any(|(k, t, _)| {
-                ra.iter().any(|(x, y, _)| x == k && y == t)
-                    && ob.temp_reads.iter().any(|(n, y, _)| {
-                        y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
-                    })
-            })
+        rb.iter().filter(|(k, _, _)| k == anchor).any(|(k, t, st)| {
+            let states = |r: &Reads| {
+                r.iter()
+                    .filter(|(x, y, _)| x == k && y == t)
+                    .map(|x| x.2)
+                    .collect::<Vec<_>>()
+            };
+            let a = states(ra);
+            !a.is_empty()
+                && !a.contains(st)
+                && states(rb).len() == 1
+                && ob.temp_reads.iter().any(|(n, y, _)| {
+                    y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
+                })
+        })
     }
 
     fn read_pairing(&self, a: (&[Outcome], &[Reads]), b: (&[Outcome], &[Reads])) -> ReadPairing {
@@ -4240,6 +4262,110 @@ mod cap_tests {
         c.emit(&Kind::Baseline, div(), &o, &o, true, None, None);
         assert_eq!(c.out.findings.len(), 1);
         assert_eq!(c.out.findings[0].verdict, Verdict::Different);
+    }
+
+    /// Issue #533: B reads a temporary table in A's state before its
+    /// placeholder, catches the raise, and the same read runs again and sees
+    /// another state. The state read before the stop does not show the
+    /// difference, so it does not lift the cap.
+    #[test]
+    fn a_read_before_the_stop_counts_only_with_the_differing_state() {
+        let art = crate::Artifact::new(
+            "a.sql",
+            Dialect::Tsql,
+            "CREATE PROCEDURE p AS\nBEGIN\n  DECLARE @t TABLE (a int);\n  DECLARE @n int;\n  \
+             SELECT @n = COUNT(*) FROM @t;\n  INSERT INTO u (a) VALUES (@n);\nEND",
+        );
+        let (a, b) = (
+            Analyzed::new(&art, Side::A, 3),
+            Analyzed::new(&art, Side::B, 3),
+        );
+        let env = Env::from_flips(&BTreeMap::new());
+        let file_work = FileWork {
+            start: sqldiff_model::work::now().total(),
+            cap: file_work_cap(1, 0),
+            offset: 0,
+        };
+        let (ra, rb) = (
+            routines_of(&a).first().cloned(),
+            routines_of(&b).first().cloned(),
+        );
+        let c = Collector::new(&a, &b, env, ra, rb, Rc::new(Cell::new(0)), file_work);
+        let t = c.sb.cfg.temps.keys().next().expect("a temporary table");
+        let nodes = c.sb.plain_reads(t);
+        let (read, stop) = (nodes[0], nodes[0] + 1000);
+        let key = c.sb.read_key(read, t).expect("a read key");
+        let seen = |states: &[TempState]| -> Reads {
+            states
+                .iter()
+                .map(|&s| (key.clone(), t.clone(), s))
+                .collect()
+        };
+        let before = |a: &[TempState], b: &[TempState], trace: Vec<NodeId>| {
+            let mut o = Outcome::empty();
+            o.trace = super::super::interp::Trace::new(trace);
+            o.temp_reads = b.iter().map(|&s| (read, t.clone(), s)).collect();
+            c.seen_before_stop(("txn.temp-state", &key), (stop, 1), &o, &seen(a), &seen(b))
+        };
+        use TempState::{Empty, Rows};
+        // Read once, before the stop, in a state A never sees.
+        assert!(before(&[Rows], &[Empty], vec![read, stop]));
+        // The same state before the stop; another one only after it.
+        assert!(!before(&[Empty], &[Empty, Rows], vec![read, stop, read]));
+        // Two states, so which was read first is not known.
+        assert!(!before(&[Rows], &[Empty, Rows], vec![read, stop, read]));
+        // A sees B's state too, on another visit.
+        assert!(!before(&[Empty, Rows], &[Empty], vec![read, stop]));
+        // Read only after the stop.
+        assert!(!before(&[Rows], &[Empty], vec![stop, read]));
+    }
+
+    /// Issue #533: a pair that stopped at a placeholder shows nothing about
+    /// which assumption a finding rests on, so [`Collector::persists`] does
+    /// not count it.
+    #[test]
+    fn a_pair_stopped_at_a_placeholder_does_not_count_for_persists() {
+        let tsql = crate::Artifact::new(
+            "a.sql",
+            Dialect::Tsql,
+            "CREATE PROCEDURE dbo.p AS\nBEGIN\n  DECLARE @T TABLE (a int);\n  \
+             INSERT INTO @T VALUES (1);\n  INSERT INTO dbo.u (a) SELECT a FROM @T;\nEND\n",
+        );
+        let shown = |raise: &str| {
+            let pg = crate::Artifact::new(
+                "b.sql",
+                Dialect::Postgres,
+                format!(
+                    "CREATE PROCEDURE p()\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  \
+                     CREATE TEMP TABLE tv__dbo__p__t (a integer);\n  {raise}\n  \
+                     INSERT INTO pg_temp.tv__dbo__p__t VALUES (1);\n  \
+                     INSERT INTO u (a) SELECT a FROM pg_temp.tv__dbo__p__t;\nEND;\n$$;\n"
+                ),
+            );
+            let (a, b) = (
+                Analyzed::new(&tsql, Side::A, 3),
+                Analyzed::new(&pg, Side::B, 3),
+            );
+            let env = Env::from_flips(&BTreeMap::new());
+            let sc = env.scenario();
+            let file_work = FileWork {
+                start: sqldiff_model::work::now().total(),
+                cap: file_work_cap(1, 0),
+                offset: 0,
+            };
+            let (ra, rb) = (
+                routines_of(&a).first().cloned(),
+                routines_of(&b).first().cloned(),
+            );
+            let c = Collector::new(&a, &b, env, ra, rb, Rc::new(Cell::new(0)), file_work);
+            c.divergences_of(&Kind::Baseline, &sc, &sc)
+                .iter()
+                .any(|(rule, _)| *rule == "txn.temp-state")
+        };
+        assert!(shown("RAISE EXCEPTION 'no product version';"));
+        assert!(!shown(
+            "RAISE EXCEPTION 'sqldiff: statement at source line 4 was not converted';"
+        ));
     }
 }
 
