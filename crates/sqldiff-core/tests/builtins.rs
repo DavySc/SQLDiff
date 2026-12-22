@@ -1004,5 +1004,114 @@ fn collate_database_default_compares_as_the_plain_column() {
             ),
             "{other}"
         );
+
+/// ISNULL converts its replacement to the first argument's type. A clock
+/// read has a type without precision, which is not "fits any precision"
+/// (#525): SYSDATETIME() is datetime2(7), GETDATE() datetime.
+#[test]
+fn isnull_does_not_keep_a_clock_read_in_a_coarser_type() {
+    let ms = "CREATE TABLE dbo.M (Sd smalldatetime NULL, Dt datetime NULL, \
+              T0 datetime2(0) NULL, T6 datetime2(6) NULL, T7 datetime2(7) NULL);";
+    let pg = "CREATE TABLE M (Sd timestamp(0) NULL, Dt timestamp(3) NULL, \
+              T0 timestamp(0) NULL, T6 timestamp(6) NULL, T7 timestamp(6) NULL);";
+    let report = |a: &str, b: &str, db: Dialect, ddl_a: &str, ddl_b: &str| {
+        let opts = Options {
+            catalog_a: vec![Artifact::new("catalog.sql", Dialect::Tsql, ddl_a)],
+            catalog_b: vec![Artifact::new("catalog.sql", db, ddl_b)],
+            ..Options::default()
+        };
+        diff(
+            &Artifact::new("a.sql", Dialect::Tsql, a),
+            &Artifact::new("b.sql", db, b),
+            &opts,
+        )
+    };
+    let equal = |r: &Report| matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions);
+    let tsql = |x: &str, y: &str| {
+        let a = format!("SELECT {x} AS v FROM dbo.M;");
+        let b = format!("SELECT {y} AS v FROM dbo.M;");
+        report(&a, &b, Dialect::Tsql, ms, ms)
+    };
+
+    // The issue's pair, and the same against PostgreSQL's other clocks.
+    for clock in ["statement_timestamp()::timestamp", "now()::timestamp"] {
+        let r = report(
+            "SELECT ISNULL(Sd, SYSDATETIME()) AS v FROM dbo.M;",
+            &format!("SELECT COALESCE(Sd, {clock}) AS v FROM M;"),
+            Dialect::Postgres,
+            ms,
+            pg,
+        );
+        assert!(!equal(&r), "{clock}: {:?}", r.verdict());
+    }
+
+    // COALESCE returns the clock as it is, ISNULL rounds it.
+    for (col, clock) in [
+        ("Sd", "SYSDATETIME()"),
+        ("Dt", "SYSDATETIME()"),
+        ("T0", "SYSDATETIME()"),
+        ("T6", "SYSDATETIME()"),
+        ("Sd", "GETDATE()"),
+        ("Sd", "CURRENT_TIMESTAMP"),
+    ] {
+        let r = tsql(
+            &format!("ISNULL({col}, {clock})"),
+            &format!("COALESCE({col}, {clock})"),
+        );
+        assert_eq!(r.verdict(), Verdict::Different, "{col} {clock}");
+        assert!(r.findings.iter().any(|f| f.rule == "equiv.isnull-type"));
+    }
+
+    // Not known to be cut off or kept: not proven.
+    for (col, value) in [
+        ("T0", "GETDATE()"),
+        ("T6", "CURRENT_TIMESTAMP"),
+        ("T0", "DATEADD(day, 1, SYSDATETIME())"),
+    ] {
+        let r = tsql(
+            &format!("ISNULL({col}, {value})"),
+            &format!("COALESCE({col}, {value})"),
+        );
+        assert_eq!(r.verdict(), Verdict::Unknown, "{col} {value}");
+    }
+    let r = tsql("ISNULL(GETDATE(), SYSDATETIME())", "GETDATE()");
+    assert!(!equal(&r), "{:?}", r.verdict());
+
+    // The type holds the value: ISNULL stays COALESCE.
+    for (col, value) in [
+        ("T7", "SYSDATETIME()"),
+        ("T7", "GETDATE()"),
+        ("T7", "DATEADD(day, 1, SYSDATETIME())"),
+        ("Dt", "GETDATE()"),
+        ("Dt", "CURRENT_TIMESTAMP"),
+        ("Sd", "Sd"),
+        ("T6", "T0"),
+    ] {
+        let r = tsql(
+            &format!("ISNULL({col}, {value})"),
+            &format!("COALESCE({col}, {value})"),
+        );
+        assert!(equal(&r), "{col} {value}: {:?}", r.verdict());
+    }
+    // Typed operands as before.
+    for (col, value) in [("T0", "T6"), ("Sd", "T6"), ("T7", "Dt")] {
+        let r = tsql(
+            &format!("ISNULL({col}, {value})"),
+            &format!("COALESCE({col}, {value})"),
+        );
+        assert_eq!(r.verdict(), Verdict::Different, "{col} {value}");
+    }
+
+    // A store: the two catalogs' columns round the clock differently.
+    let other = ms.replace("Sd smalldatetime", "Sd datetime2(7)");
+    for clock in ["SYSDATETIME()", "GETDATE()"] {
+        let r = report(
+            &format!("UPDATE dbo.M SET Sd = {clock};"),
+            &format!("UPDATE dbo.M SET Sd = ({clock});"),
+            Dialect::Tsql,
+            ms,
+            &other,
+        );
+        assert!(!equal(&r), "store {clock}: {:?}", r.verdict());
     }
 }

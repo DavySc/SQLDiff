@@ -1356,7 +1356,28 @@ impl<'a> Canon<'a> {
         }
     }
 
-    /// Whether a value of type `src` is stored in `dst` unchanged.
+    /// The type of the value `v`, where `ty` has no precision because `v` is
+    /// a clock read: SYSDATETIME() is datetime2(7), GETDATE() and T-SQL's
+    /// CURRENT_TIMESTAMP are datetime, and PostgreSQL's clocks have 6
+    /// fraction digits. `ty` as it is for anything else.
+    fn clock_ty(&self, v: &Term, ty: Ty) -> Ty {
+        let kind = v.is("time").then(|| v.kid(0).and_then(Term::atom));
+        let (len, scale) = match (self.d, kind.flatten()) {
+            (Dialect::Tsql, Some("stmt")) => (7, None),
+            (Dialect::Tsql, Some("stmt-datetime")) => (3, Some(300)),
+            (Dialect::Postgres, Some("call" | "txn" | "clock" | MESSAGE_CLOCK)) => (6, None),
+            _ => return ty,
+        };
+        Ty {
+            len: Some(len),
+            scale,
+            ..ty
+        }
+    }
+
+    /// Whether a value of type `src` is stored in `dst` unchanged. A string,
+    /// number or time of unknown length or precision does not fit a bounded
+    /// one (give a clock read its type first, `clock_ty`).
     fn fits(&self, dst: &Ty, src: &Ty) -> bool {
         // An int (up to 32 bits) is inside the money range; a bigint is not.
         if dst.fam == Fam::Money && src.fam == Fam::Int {
@@ -1386,12 +1407,10 @@ impl<'a> Canon<'a> {
             }
             // A double does not fit a single (`conv_rule`).
             Fam::Float => !narrows_float(dst, src),
-            // Fewer fractional digits (or other ticks) round the value. A time
-            // of unknown precision (SYSDATETIME(), now()) is the time source's
-            // question, not this one.
+            // Fewer fractional digits (or other ticks) round the value, so
+            // one of unknown precision may be rounded too.
             Fam::Timestamp | Fam::TimestampTz | Fam::Time => {
-                src.len.is_none()
-                    || (dst.scale == src.scale && dst.len.zip(src.len).is_some_and(|(d, s)| d >= s))
+                dst.scale == src.scale && dst.len.zip(src.len).is_some_and(|(d, s)| d >= s)
             }
             // The engine does not know which type an `Other` is (BINARY(n),
             // IMAGE, MONEY, an alias type, …): the store may pad, cut off,
@@ -1481,8 +1500,16 @@ impl<'a> Canon<'a> {
                 return (v.0, Some(*d));
             }
         }
+        // In a comparison with Db2 for i, storing a time of unknown precision
+        // is left to the time source's question on both sides.
+        let db2 = self.d == Dialect::Db2i || self.other == Some(Dialect::Db2i);
+        let timeless = |s: &Ty| {
+            s.len.is_none()
+                && s.fam == d.fam
+                && matches!(s.fam, Fam::Timestamp | Fam::TimestampTz | Fam::Time)
+        };
         match &v.1 {
-            Some(s) if self.fits(d, s) => v,
+            Some(s) if (db2 && timeless(s)) || self.fits(d, &self.clock_ty(&v.0, *s)) => v,
             None if matches!(v.0.head(), "null") => v,
             _ => self.convert(*d, v, if var { How::Var } else { How::Store }),
         }
@@ -3267,15 +3294,30 @@ impl<'a> Canon<'a> {
                     }
                 }
                 let (b, bty) = (&args[1].0, args[1].1);
+                // A clock read has a type without precision.
+                let known = bty.map(|y| self.clock_ty(b, y));
+                let getdate = *b == n("time", vec![a("stmt-datetime")]);
+                // datetime2(7) holds every datetime2, datetime and
+                // smalldatetime value, so one of unknown precision too.
+                let widest = |x: Ty| (x.fam, x.len, x.scale) == (Fam::Timestamp, Some(7), None);
                 let fits = matches!(b.head(), "null")
                     || (b.is("str")
                         && b.kid(0).and_then(Term::atom) == Some("")
                         && first_ty.is_some_and(|t| t.is_string()))
-                    || matches!((first_ty, bty), (Some(x), Some(y)) if self.fits(&x, &y));
+                    || matches!((first_ty, known), (Some(x), Some(y))
+                        if self.fits(&x, &y)
+                            || (widest(x) && y.fam == Fam::Timestamp && bty.is_some_and(|t| t.len.is_none())));
+                // Whether it is cut off or rounded is not known: a time whose
+                // precision (or whose first argument's) is unknown, or a
+                // datetime read into a datetime2 of fewer than 7 digits.
+                let unsure = matches!((first_ty, bty, known), (Some(x), Some(y), Some(k))
+                    if x.fam == y.fam
+                        && matches!(y.fam, Fam::Timestamp | Fam::TimestampTz | Fam::Time)
+                        && y.len.is_none()
+                        && (x.len.is_none() || k.len.is_none() || (getdate && x.scale.is_none())));
                 if fits {
                     portable("coalesce", args, first_ty)
-                } else if let (Some(x), Some(y)) = (first_ty, bty) {
-                    let _ = y;
+                } else if let (Some(x), false) = (first_ty.filter(|_| bty.is_some()), unsure) {
                     (
                         n(
                             "isnull-narrow",
