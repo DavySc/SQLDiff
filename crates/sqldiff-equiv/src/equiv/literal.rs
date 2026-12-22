@@ -282,6 +282,78 @@ pub fn convert(
     }
 }
 
+/// What a T-SQL string literal becomes beside a value of another type in a
+/// CASE or COALESCE ([`Branch`]), against PostgreSQL: `Some` when both
+/// engines read the literal as the same value, unchanged, with the
+/// assumption the T-SQL reading rests on. SQL Server converts the literal to
+/// the branch type and its precision or scale; PostgreSQL resolves it to the
+/// type without a type modifier, keeping every digit it holds (six of a
+/// second). `None` when the value may be rounded, cut or rejected on either
+/// side, or is read some other way.
+#[allow(clippy::option_option)]
+pub fn same_in_branch(s: &str, t: Branch) -> Option<Option<(&'static str, &'static str)>> {
+    const T: Dialect = Dialect::Tsql;
+    let fraction = |f: &str| f.trim_end_matches('0').len() as u32;
+    match t {
+        Branch::Date => {
+            let dt = datetime(s, T)?;
+            (dt.time.is_none() && dt.valid_year(1, 9999)).then_some(None)
+        }
+        // datetime2(p) and time(p): SQL Server rounds to p digits and reads
+        // at most 7, PostgreSQL rounds to 6.
+        Branch::DateTime2(p) => {
+            let dt = datetime(s, T)?;
+            let frac = dt.time.as_ref().map_or("", |t| t.frac.as_str());
+            (frac.len() <= 7 && fraction(frac) <= p.min(6) && dt.valid_year(1, 9999))
+                .then_some(None)
+        }
+        Branch::Time(p) => {
+            let tm = time(s)?;
+            (tm.frac.len() <= 7 && fraction(&tm.frac) <= p.min(6)).then_some(None)
+        }
+        // More than three fraction digits fail the conversion on SQL Server.
+        Branch::Datetime | Branch::Smalldatetime => {
+            let target = if t == Branch::Datetime {
+                Target::Datetime
+            } else {
+                Target::Smalldatetime
+            };
+            if datetime(s, T)?.time.is_some_and(|t| t.frac.len() > 3) {
+                return None;
+            }
+            convert(s, target, T, true).map(|(_, asm)| asm)
+        }
+        Branch::Exact { p, s: scale } => {
+            let (_, int, frac) = decimal(s)?;
+            (frac.len() as u32 <= scale && int.len() as u32 <= p.saturating_sub(scale))
+                .then_some(None)
+        }
+        Branch::Int => integer(s).map(|_| None),
+        Branch::Float => decimal(s).map(|_| None),
+        Branch::Bit => convert(s, Target::Bit, T, true).map(|(_, asm)| asm),
+        Branch::Uuid => convert(s, Target::Uuid, T, true).map(|(_, asm)| asm),
+    }
+}
+
+/// The T-SQL type of a CASE or COALESCE branch beside a string literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Branch {
+    Date,
+    DateTime2(u32),
+    Datetime,
+    Smalldatetime,
+    Time(u32),
+    /// decimal, numeric and money: precision and scale.
+    Exact {
+        p: u32,
+        s: u32,
+    },
+    Int,
+    Float,
+    Bit,
+    Uuid,
+}
+
 pub const FACT_V33: (&str, &str) = (
     "ASM-FACT-V33",
     "Db2 for i reads a date or timestamp string the same way when it is assigned or stored as when it is cast: 'yyyy-mm-dd' as that date, 'yyyy-mm-dd hh:mm:ss.n' and 'yyyy-mm-dd-hh.mm.ss.n' as that timestamp, the fraction padded with zeros (IBM i SQL Reference, Date strings and Timestamp strings; fact V33, not checked on a real system)",
@@ -595,6 +667,22 @@ mod tests {
         assert_eq!(v("2020-01-01 24:00:00", pg, P), None);
         assert_eq!(v("20›0101", ts, T), None);
         assert_eq!(fraction_digits("abc›defgh"), None);
+    }
+
+    #[test]
+    fn a_literal_beside_a_branch_keeps_its_value_or_is_refused() {
+        let same = |s: &str, t| same_in_branch(s, t).is_some();
+        assert!(same("2020-01-01 12:00", Branch::Smalldatetime));
+        assert!(!same("2020-01-01 12:00:30", Branch::Smalldatetime));
+        assert!(same("2020-01-01T12:00:00.500", Branch::DateTime2(1)));
+        assert!(!same("2020-01-01T12:00:00.5", Branch::DateTime2(0)));
+        // PostgreSQL rounds a seventh digit away.
+        assert!(!same("2020-01-01T12:00:00.1234567", Branch::DateTime2(7)));
+        assert!(!same("2079-06-07", Branch::Smalldatetime));
+        assert_eq!(
+            same_in_branch("2020-01-02", Branch::Datetime),
+            Some(Some(DATEFORMAT))
+        );
     }
 
     #[test]
