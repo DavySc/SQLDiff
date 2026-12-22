@@ -154,3 +154,49 @@ CREATE TABLE dbo.Loaded WITH (DISTRIBUTION = ROUND_ROBIN) AS SELECT 1 AS X;";
         r.findings
     );
 }
+
+/// `ONLINE = OFF` on a key added to a table is the default way its index is
+/// built: passed over. `ONLINE = ON` is not: SQL Server fails the statement
+/// where it cannot build online. The key is still compared: T-SQL's UNIQUE
+/// holds one NULL, PostgreSQL's any number without NULLS NOT DISTINCT. A
+/// key inside `CREATE TABLE` does not take the option.
+#[test]
+fn online_on_an_added_key_is_how_its_index_is_built() {
+    let t = "CREATE TABLE dbo.K (A int NOT NULL, B int NULL);
+ALTER TABLE dbo.K ADD CONSTRAINT AK_K UNIQUE NONCLUSTERED (A ASC, B ASC) WITH (PAD_INDEX = OFF, IGNORE_DUP_KEY = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON);";
+    let p = "CREATE TABLE K (A integer NOT NULL, B integer NULL);
+ALTER TABLE K ADD CONSTRAINT AK_K UNIQUE NULLS NOT DISTINCT (A, B);";
+    equal(t, p);
+    let r = run(t, &p.replace(" NULLS NOT DISTINCT", ""));
+    assert_eq!(r.verdict(), Verdict::Different, "{:#?}", r.unknown_reasons);
+    assert!(
+        r.findings.iter().any(|f| f.rule == "equiv.unique-nulls"),
+        "{:#?}",
+        r.findings
+    );
+    not_equal(t, &p.replace("(A, B)", "(A)"), "AK_K");
+    // `ONLINE = ON` fails on SQL Server 2022 when the ALTER adds two keys
+    // (Msg 1758), and for a clustered key over a text column (Msg 2725);
+    // PostgreSQL's ALTER succeeds. Never equal, with one key or two.
+    not_equal(&t.replace("ONLINE = OFF", "ONLINE = ON"), p, "ONLINE");
+    not_equal(&t.replace("ONLINE = OFF", "ONLINE = MAYBE"), p, "ONLINE");
+    not_equal(
+        "CREATE TABLE dbo.K (A int NOT NULL, C int NOT NULL);
+ALTER TABLE dbo.K ADD CONSTRAINT O2 UNIQUE (C), CONSTRAINT O3 PRIMARY KEY (A) WITH (ONLINE = ON);",
+        "CREATE TABLE K (A integer NOT NULL, C integer NOT NULL);
+ALTER TABLE K ADD CONSTRAINT O2 UNIQUE NULLS NOT DISTINCT (C), ADD CONSTRAINT O3 PRIMARY KEY (A);",
+        "ONLINE",
+    );
+    // Still refused: an option that changes what the key accepts, and the
+    // option inside CREATE TABLE.
+    not_equal(
+        &t.replace("IGNORE_DUP_KEY = OFF", "IGNORE_DUP_KEY = ON"),
+        p,
+        "IGNORE_DUP_KEY",
+    );
+    not_equal(
+        "CREATE TABLE dbo.K (A int NOT NULL, B int NULL, CONSTRAINT AK_K UNIQUE (A, B) WITH (ONLINE = OFF));",
+        "CREATE TABLE K (A integer NOT NULL, B integer NULL, CONSTRAINT AK_K UNIQUE NULLS NOT DISTINCT (A, B));",
+        "ONLINE",
+    );
+}

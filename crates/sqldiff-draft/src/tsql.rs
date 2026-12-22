@@ -7807,6 +7807,26 @@ impl<'a> Cx<'a> {
             })
             .map(|j| it[j].clone())
             .collect();
+        // T-SQL's unique constraint holds one NULL (NULLs are equal keys);
+        // PostgreSQL's holds any number unless NULLS NOT DISTINCT.
+        let kept = match unique_at(&kept).filter(|_| !self.db2()) {
+            Some(u) => {
+                self.note(Status::Converted, "tsql.unique-nulls", "UNIQUE constraint gets NULLS NOT DISTINCT: in T-SQL a unique constraint treats NULLs as equal keys, so it holds one row with NULL, as NULLS NOT DISTINCT does.");
+                let pos = kept[u].pos.1;
+                const RULE: &str = "tsql.index.nulls-not-distinct";
+                let mut out = kept[..=u].to_vec();
+                for w in ["NULLS", "NOT", "DISTINCT"] {
+                    out.push(T::made(WHITESPACE, " ", pos, RULE));
+                    out.push(T::made(IDENT, w, pos, RULE));
+                }
+                if kept.get(u + 1).is_some_and(|t| t.k != WHITESPACE) {
+                    out.push(T::made(WHITESPACE, " ", pos, RULE));
+                }
+                out.extend(kept[u + 1..].iter().cloned());
+                out
+            }
+            None => kept,
+        };
         Ok(collapse_spaces(&self.expr(&kept)))
     }
 
@@ -7933,6 +7953,19 @@ impl<'a> Cx<'a> {
                     "column COLLATE: choose a PostgreSQL collation (a nondeterministic ICU collation for case-insensitive)",
                     "column COLLATE: Db2 for i compares by the program's sort sequence (SRTSEQ), not per column",
                 ));
+            }
+            // A column's UNIQUE holds one NULL in T-SQL, as a table
+            // constraint's does (`constraint_def_inner`).
+            if t.is("UNIQUE") && !self.db2() {
+                const RULE: &str = "tsql.index.nulls-not-distinct";
+                self.note(Status::Converted, "tsql.unique-nulls", "UNIQUE constraint gets NULLS NOT DISTINCT: in T-SQL a unique constraint treats NULLs as equal keys, so it holds one row with NULL, as NULLS NOT DISTINCT does.");
+                rest.push(t.clone());
+                for w in ["NULLS", "NOT", "DISTINCT"] {
+                    rest.push(T::made(WHITESPACE, " ", t.pos.1, RULE));
+                    rest.push(T::made(IDENT, w, t.pos.1, RULE));
+                }
+                j += 1;
+                continue;
             }
             if t.is("DEFAULT") && self.db2() {
                 // Db2 defaults are constants or special registers, unparenthesised.
@@ -12932,6 +12965,13 @@ fn qualify_index(ts: Vec<T>) -> Vec<T> {
     out.push(ts[dot].clone());
     out.extend(ts[name..].iter().cloned());
     out
+}
+
+/// The `UNIQUE` of a table constraint (`[CONSTRAINT n] UNIQUE (cols)`): the
+/// word outside every parenthesis.
+fn unique_at(it: &[T]) -> Option<usize> {
+    let ds = crate::tok::depths(it);
+    (0..it.len()).find(|&j| ds[j] == 0 && it[j].is("UNIQUE"))
 }
 
 /// `NULLS NOT DISTINCT` put in a PostgreSQL unique index: before its
