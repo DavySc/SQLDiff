@@ -688,3 +688,27 @@ fn an_ignored_status_goes_to_a_variable_nobody_reads() {
         "as a row",
     );
 }
+
+/// Issue #535 item 1: the call comparison reads no columns (an argument is a
+/// literal or a variable), so it needs no check of column types: an argument
+/// that reads a column the two catalogs type differently is not compared,
+/// nor is a column name in an argument's place.
+#[test]
+fn a_column_read_in_a_call_argument_is_not_compared() {
+    let cat_t = format!("{CAT_T}GO\nCREATE TABLE dbo.M (Id int NOT NULL, Mix datetime NULL);\n");
+    let cat_p = format!("{CAT_P}CREATE TABLE M (Id integer NOT NULL, Mix date NULL);\n");
+    let o = opts(&cat_t, &cat_p);
+    unknown_with(
+        "EXEC dbo.Touch (SELECT MAX(Mix) FROM dbo.M), 1;",
+        "CALL Touch((SELECT MAX(Mix) FROM M), 1);",
+        &o,
+        "only constants, variables and DEFAULT are compared",
+    );
+    // PostgreSQL's side alone reading it.
+    unknown_with(
+        "CREATE PROCEDURE dbo.p @d date AS\nBEGIN\n  EXEC dbo.Touch @d, 1;\nEND\n",
+        "CREATE PROCEDURE p(p_d date) LANGUAGE plpgsql AS $$\nBEGIN\n  CALL Touch((SELECT MAX(Mix) FROM M), 1);\nEND $$;\n",
+        &o,
+        "the value `( SELECT MAX ( Mix ) FROM M )` is not compared",
+    );
+}
