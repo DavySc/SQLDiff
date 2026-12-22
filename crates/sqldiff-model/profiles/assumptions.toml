@@ -347,6 +347,13 @@ fact = "Callers write DATETIME values that need no rounding."
 sites = ["sqldiff-draft/src/tsql.rs"]
 
 [[assumption]]
+id = "ASM-DATETIME-TICK"
+statement = "No value depends on T-SQL datetime's 1/300 s tick: a datetime column converted to timestamp(3) holds whole milliseconds as T-SQL shows them (ending in 0, 3 or 7), and nothing reads the third of a millisecond between a tick and what T-SQL shows for it (T-SQL keeps .003 as 3 1/3 ms: DATEDIFF and DATEPART in milliseconds or finer and a comparison with a datetime2 value see it). A value with other milliseconds is rounded to a tick by T-SQL and kept by PostgreSQL. Columns in a conversion check only; variables, parameters and other precisions than timestamp(3) are not covered. Probed on SQL Server 2022 and PostgreSQL 18 (eval/datetime-tick)."
+discharge = "deployment"
+fact = "Writers store datetime values that are already on a tick as shown (milliseconds ending in 0, 3 or 7), and no code computes with milliseconds or finer on them."
+sites = ["sqldiff-equiv/src/equiv/table.rs"]
+
+[[assumption]]
 id = "ASM-DATETIMEOFFSET"
 statement = "Nobody reads the original offset of a DATETIMEOFFSET value (timestamptz keeps the instant only)."
 discharge = "deployment"
