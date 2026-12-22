@@ -7317,7 +7317,9 @@ impl<'a> Cx<'a> {
         let mut i = 0;
         let mut dropped = false;
         while i < ts.len() {
-            let after_paren = prev_sig(ts, i).is_some_and(|p| ts[p].k == R_PAREN);
+            // After the column list, or after another storage clause (`ON
+            // [PRIMARY] TEXTIMAGE_ON [PRIMARY]`).
+            let after_paren = prev_sig(ts, i).is_some_and(|p| ts[p].k == R_PAREN || cut[p]);
             if ds[i] == 0 && after_paren && (ts[i].is("ON") || ts[i].is("TEXTIMAGE_ON")) {
                 let mut nx = next_sig(ts, i).unwrap_or(i);
                 // `ON scheme (column)`: a partition scheme with its column.

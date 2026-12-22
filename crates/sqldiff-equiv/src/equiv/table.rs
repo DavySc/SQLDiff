@@ -144,6 +144,9 @@ pub struct Table {
     pub checks: Vec<Check>,
     /// Storage clauses passed over, as written.
     pub storage: Vec<String>,
+    /// T-SQL: the partitioning columns of the table's and its keys'
+    /// partition schemes (`ON scheme (column)`).
+    pub partition_cols: Vec<Name>,
 }
 
 type R<T> = Result<T, String>;
@@ -328,6 +331,54 @@ pub(super) fn filegroup(ts: &[Tok], i: usize, storage: &mut Vec<String>) -> R<us
     Ok(i + 2)
 }
 
+/// T-SQL `ON filegroup`, or `ON scheme (column)` after a key or the table of
+/// a `CREATE TABLE`. A partition scheme places each row by its partitioning
+/// column and rejects none (a partition function's ranges cover every value,
+/// NULL included: Microsoft Learn, "CREATE PARTITION FUNCTION"), so it is
+/// storage like a filegroup; its one rule on the table's shape, that a
+/// unique key holds the partitioning column, is checked by `parse` from
+/// `partition_cols`.
+/// The partitioning columns a T-SQL `CREATE TABLE` names, found without
+/// reading the rest of the statement (so also where `parse` refuses it):
+/// every `) ON scheme (columns)`, after the column list or a key's. `ON
+/// DELETE`, `ON [PRIMARY]` and `REFERENCES t (c)` do not have that shape.
+pub(super) fn partition_columns(ts: &[Tok]) -> Vec<Name> {
+    let mut out = Vec::new();
+    for i in 1..ts.len() {
+        if ts[i - 1].kind == K::RParen
+            && word(ts.get(i), "ON")
+            && ts.get(i + 1).and_then(name_of).is_some()
+            && ts.get(i + 2).is_some_and(|x| x.kind == K::LParen)
+        {
+            let end = close(ts, i + 2).unwrap_or(ts.len() - 1);
+            out.extend(
+                ts[i + 3..end.max(i + 3).min(ts.len())]
+                    .iter()
+                    .filter_map(name_of),
+            );
+        }
+    }
+    out
+}
+
+fn placement(ts: &[Tok], i: usize, t: &mut Table) -> R<usize> {
+    if word(ts.get(i), "ON")
+        && ts.get(i + 1).and_then(name_of).is_some()
+        && ts.get(i + 2).is_some_and(|x| x.kind == K::LParen)
+    {
+        let end = close(ts, i + 2)?;
+        let [c] = &ts[i + 3..end] else {
+            return Err(format!("the partition scheme `{}`", text(&ts[i..=end])));
+        };
+        let c =
+            name_of(c).ok_or_else(|| format!("the partition scheme `{}`", text(&ts[i..=end])))?;
+        t.partition_cols.push(c);
+        t.storage.push(text(&ts[i..=end]));
+        return Ok(end + 1);
+    }
+    filegroup(ts, i, &mut t.storage)
+}
+
 /// Reads a whole `CREATE TABLE` statement (terminator dropped).
 /// The name a plain `CREATE TABLE name (…)` creates, without reading the
 /// rest of the statement.
@@ -412,6 +463,7 @@ pub fn parse(ts: &[Tok], d: Dialect) -> R<Table> {
         fks: Vec::new(),
         checks: Vec::new(),
         storage: Vec::new(),
+        partition_cols: Vec::new(),
     };
     let mut items = split(&ts[i + 1..end]);
     // SQL Server takes one trailing comma in the column list.
@@ -440,6 +492,22 @@ pub fn parse(ts: &[Tok], d: Dialect) -> R<Table> {
         }
     }
     tail(&ts[end + 1..], d, &mut t)?;
+    // SQL Server creates a partitioned table only when each of its unique
+    // keys holds the partitioning column (Microsoft Learn, "Partitioned
+    // tables and indexes", "Partitioning unique indexes"; a key placed on a
+    // filegroup of its own is exempt, which this does not use): a table it
+    // would reject is not compared with one PostgreSQL creates.
+    for c in &t.partition_cols {
+        // Names as written: equal spellings are one column under every
+        // collation.
+        let holds = |k: &Key| k.cols.iter().any(|x| x.text == c.text);
+        if !t.columns.iter().any(|x| x.name.text == c.text) || !t.keys.iter().all(holds) {
+            return Err(format!(
+                "a partition scheme on {}, which is not a column of every primary and unique key",
+                c.text
+            ));
+        }
+    }
     computed_types(&mut t)?;
     if t.columns.is_empty() {
         return Err("a table without columns".into());
@@ -452,7 +520,8 @@ fn tail(ts: &[Tok], d: Dialect, t: &mut Table) -> R<()> {
     while i < ts.len() {
         let w = ts[i].up.as_str();
         i = match (d, w) {
-            (Dialect::Tsql, "ON" | "TEXTIMAGE_ON") => filegroup(ts, i, &mut t.storage)?,
+            (Dialect::Tsql, "ON") => placement(ts, i, t)?,
+            (Dialect::Tsql, "TEXTIMAGE_ON") => filegroup(ts, i, &mut t.storage)?,
             (Dialect::Tsql, "WITH") => storage_options(
                 ts,
                 i,
@@ -496,15 +565,15 @@ fn clustering(ts: &[Tok], i: usize, d: Dialect, storage: &mut Vec<String>) -> us
 }
 
 /// Index options and filegroup after a key's column list.
-fn key_tail(ts: &[Tok], mut i: usize, d: Dialect, storage: &mut Vec<String>) -> R<usize> {
+fn key_tail(ts: &[Tok], mut i: usize, d: Dialect, t: &mut Table) -> R<usize> {
     loop {
         match (d, ts.get(i).map(|t| t.up.as_str())) {
             (Dialect::Tsql, Some("WITH")) => {
-                i = storage_options(ts, i, TSQL_INDEX_STORAGE, storage)?
+                i = storage_options(ts, i, TSQL_INDEX_STORAGE, &mut t.storage)?
             }
-            (Dialect::Tsql, Some("ON")) => i = filegroup(ts, i, storage)?,
+            (Dialect::Tsql, Some("ON")) => i = placement(ts, i, t)?,
             (Dialect::Postgres, Some("WITH")) if !word(ts.get(i + 1), "TIME") => {
-                i = storage_options(ts, i, &["FILLFACTOR", "DEDUPLICATE_ITEMS"], storage)?
+                i = storage_options(ts, i, &["FILLFACTOR", "DEDUPLICATE_ITEMS"], &mut t.storage)?
             }
             _ => return Ok(i),
         }
@@ -632,8 +701,14 @@ pub(super) fn constraint_item(
         fks: Vec::new(),
         checks: Vec::new(),
         storage: Vec::new(),
+        partition_cols: Vec::new(),
     };
     table_constraint(ts, d, &mut t)?;
+    // The table's own placement is not in this statement, so what the key's
+    // scheme asks of it is not known.
+    if !t.partition_cols.is_empty() {
+        return Err("a partition scheme".into());
+    }
     Ok((t.keys, t.fks, t.checks, t.storage))
 }
 
@@ -667,7 +742,7 @@ fn table_constraint(ts: &[Tok], d: Dialect, t: &mut Table) -> R<()> {
             };
             i = clustering(ts, j, d, &mut t.storage);
             let (cols, j) = col_list(ts, i, d == Dialect::Tsql)?;
-            i = key_tail(ts, j, d, &mut t.storage)?;
+            i = key_tail(ts, j, d, t)?;
             t.keys.push(Key {
                 primary,
                 name,
@@ -768,9 +843,21 @@ fn column(ts: &[Tok], d: Dialect, t: &mut Table) -> R<()> {
     if word(ts.get(1), "AS") {
         return computed_column(ts, d, t);
     }
-    let mut p = ast::Parser::new(&ts[1..], d);
+    // T-SQL `sys.geography`, `[sys].[int]`: the system types live in the
+    // `sys` schema, where nobody else can create a type, so the qualified
+    // name is the system type of that name.
+    let at = match (d, ts.get(1), ts.get(2)) {
+        (Dialect::Tsql, Some(s), Some(dot))
+            if dot.kind == K::Dot
+                && name_of(s).is_some_and(|n| n.text.eq_ignore_ascii_case("sys")) =>
+        {
+            3
+        }
+        _ => 1,
+    };
+    let mut p = ast::Parser::new(ts.get(at..).unwrap_or_default(), d);
     let ty = p.ty().map_err(|e| what(&e))?;
-    let mut i = 1 + p.pos();
+    let mut i = at + p.pos();
     let mut ty = ty;
     // PostgreSQL `timestamp(3) with time zone`: the zone comes after the precision.
     if d == Dialect::Postgres
@@ -954,7 +1041,7 @@ fn column(ts: &[Tok], d: Dialect, t: &mut Table) -> R<()> {
                     unique_nulls(ts, j, d)?
                 };
                 let k = clustering(ts, k, d, &mut t.storage);
-                let k = key_tail(ts, k, d, &mut t.storage)?;
+                let k = key_tail(ts, k, d, t)?;
                 t.keys.push(Key {
                     primary,
                     name: cname.take(),
@@ -1475,7 +1562,7 @@ pub(crate) fn tsql_type(ty: &ast::Type) -> R<Ty> {
         "DATETIME2" => Ok(Ty::DateTime2(arg(ty, 0)?.unwrap_or(7))),
         "DATETIMEOFFSET" => Ok(Ty::DateTimeOffset(arg(ty, 0)?.unwrap_or(7))),
         "UNIQUEIDENTIFIER" => none(Ty::Uuid),
-        "GEOGRAPHY" | "SYS.GEOGRAPHY" => none(Ty::Geography),
+        "GEOGRAPHY" => none(Ty::Geography),
         "BINARY" => Ok(Ty::Binary {
             fixed: true,
             len: Some(arg(ty, 0)?.unwrap_or(1)),

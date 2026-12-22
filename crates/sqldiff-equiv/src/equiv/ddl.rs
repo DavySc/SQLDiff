@@ -833,8 +833,23 @@ fn index(ts: &[Tok], d: Dialect) -> R<Index> {
             }
             (Dialect::Tsql, "WITH") => tsql_index_options(ts, i, &mut storage)?,
             // `ON scheme (column)`: partitioning places rows, nothing else.
+            // SQL Server creates a unique index on a scheme only when its
+            // key holds the partitioning column (Msg 1908), so one that
+            // does not is not compared.
             (Dialect::Tsql, "ON") if ts.get(i + 2).is_some_and(|t| t.kind == K::LParen) => {
                 let end = close(ts, i + 2)?;
+                let cols = super::table::partition_columns(&ts[i - 1..=end]);
+                if unique
+                    && (cols.is_empty()
+                        || !cols
+                            .iter()
+                            .all(|c| keys.iter().any(|k| k.name.text == c.text)))
+                {
+                    return Err(format!(
+                        "a unique index on the partition scheme `{}`, whose column is not in the index key",
+                        text(&ts[i..=end])
+                    ));
+                }
                 storage.push(text(&ts[i..=end]));
                 end + 1
             }
