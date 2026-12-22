@@ -94,15 +94,16 @@ fn clock_default_of_a_datetime2_7_column_stays_unproven() {
 
 #[test]
 fn clock_cast_to_six_digits() {
-    // Top-level statements: here the rule decides. The 7th digit of
-    // SYSDATETIME() is dropped by the cast to datetime2(6).
+    // Top-level statements. The 7th digit of SYSDATETIME() is dropped by the
+    // cast to datetime2(6), but a script's statement_timestamp() is the start
+    // of the client message, so the instants are not shown the same (#510).
     let ins = |v: &str| format!("INSERT INTO dbo.t (id, w) VALUES (1, {v});\n");
     let insp = |v: &str| format!("INSERT INTO t (id, w) VALUES (1, {v});\n");
-    let r = equal(
+    let r = run(
         &ins("CAST(SYSDATETIME() AS datetime2(6))"),
         &insp("CAST(statement_timestamp() AS timestamp(6))"),
     );
-    assert!(ids(&r).contains(&"ASM-CLOCK-FRACTION-6"), "{:?}", ids(&r));
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
     // Near misses: another precision, no cast on the T-SQL side or the
     // PostgreSQL side, another clock.
     for (a, b) in [

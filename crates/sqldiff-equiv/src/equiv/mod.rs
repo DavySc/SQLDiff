@@ -1246,23 +1246,30 @@ fn refused_lines(p: &Analyzed) -> Vec<usize> {
     p.root
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::STATEMENT)
-        .filter_map(|n| {
-            let ts = ast::tokens(&n);
-            let ts: Vec<&ast::Tok> = ts.iter().filter(|t| t.text != ";").collect();
-            let [r, e, m] = ts.as_slice() else {
-                return None;
-            };
-            if r.up != "RAISE" || e.up != "EXCEPTION" || m.kind != ast::K::Str {
-                return None;
-            }
-            ast::string_value(&m.text)
-                .ok()?
-                .strip_prefix("sqldiff: statement at source line ")?
-                .strip_suffix(" was not converted")?
-                .parse()
-                .ok()
-        })
+        .filter_map(|n| placeholder_line(&n))
         .collect()
+}
+
+/// The source line a statement names, when it is the PL/pgSQL statement the
+/// converter writes in place of one it refuses: exactly `RAISE EXCEPTION
+/// 'sqldiff: statement at source line N was not converted'`, with no other
+/// argument or option. A hand-written statement with the same text reads the
+/// same, so a caller may only use this to claim less.
+pub fn placeholder_line(n: &SyntaxNode) -> Option<usize> {
+    let ts = ast::tokens(n);
+    let ts: Vec<&ast::Tok> = ts.iter().filter(|t| t.text != ";").collect();
+    let [r, e, m] = ts.as_slice() else {
+        return None;
+    };
+    if r.up != "RAISE" || e.up != "EXCEPTION" || m.kind != ast::K::Str {
+        return None;
+    }
+    ast::string_value(&m.text)
+        .ok()?
+        .strip_prefix("sqldiff: statement at source line ")?
+        .strip_suffix(" was not converted")?
+        .parse()
+        .ok()
 }
 
 /// Compares dynamic SQL (`dynamic.rs`): T-SQL `EXEC (…)` / `sp_executesql`
@@ -1698,10 +1705,15 @@ enum Same {
 /// default reads the INSERT's): which of the two a default means depends on
 /// the statements that fill it, so it is never shown equal.
 /// An equal verdict for defaults one of which reads `statement_timestamp()`
-/// becomes "not proven"; a difference or an unknown stays as it is.
+/// becomes "not proven", and so does the script reading of that clock
+/// ([`compare::SCRIPT_CLOCK`]; a default is lowered as a script's), which
+/// gets the default's reason. A difference or another unknown stays as it is.
 fn clock_default_not_proven(v: Same, clock: bool) -> Same {
     match v {
         Same::Yes(_) if clock => Same::Unknown(STATEMENT_CLOCK_DEFAULT.to_string()),
+        Same::Unknown(r) if clock && r == compare::SCRIPT_CLOCK => {
+            Same::Unknown(STATEMENT_CLOCK_DEFAULT.to_string())
+        }
         v => v,
     }
 }

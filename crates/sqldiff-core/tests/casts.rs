@@ -677,3 +677,88 @@ fn db2_conversions() {
     ];
     check(&cases, Dialect::Db2i);
 }
+
+/// An UPDATE of M in T-SQL and PostgreSQL, the same text past the schema.
+fn update(set: &str) -> (String, String) {
+    (
+        format!("!UPDATE dbo.M SET {set} WHERE Id = 1;"),
+        format!("!UPDATE M SET {set} WHERE Id = 1;"),
+    )
+}
+
+/// A double stored in, assigned to or cast to a single (real): a value too
+/// small for a single (1e-50) becomes 0 in SQL Server and raises an
+/// underflow error in PostgreSQL. A column or parameter shows it; an
+/// expression that holds a double is not proven.
+#[test]
+fn double_to_single() {
+    let witness = Diff("equiv.cast-rounding");
+    let updates = [
+        ("R = F", witness),
+        ("R = CAST(F AS real)", witness),
+        ("R = F * Q", Unknown),
+        ("R = R * F", Unknown),
+        ("R = R * Q", Unknown),
+        ("R = -F", Unknown),
+        ("R = COALESCE(R, F)", Unknown),
+        ("R = COALESCE(Q, F)", Unknown),
+        ("R = CASE WHEN Q = 1 THEN R ELSE F END", Unknown),
+        ("R = (SELECT MAX(F) FROM M)", Unknown),
+        // No narrowing.
+        ("R = R", Eq),
+        ("F = F", Eq),
+        ("F = R", Eq),
+        ("R = -R", Eq),
+        ("R = COALESCE(R, 0)", Eq),
+        ("R = CASE WHEN Q = 1 THEN R ELSE NULL END", Eq),
+        // A literal is float or decimal in T-SQL and numeric in PostgreSQL:
+        // not proven, before this rule too.
+        ("R = 0.5", Unknown),
+        ("R = 1.5E0", Unknown),
+    ];
+    let owned: Vec<_> = updates.iter().map(|(s, w)| (update(s), *w)).collect();
+    let mut cases: Vec<_> = owned
+        .iter()
+        .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    cases.extend([
+        ("CAST(F AS real)", "CAST(F AS real)", witness),
+        ("CONVERT(real, F)", "F::real", witness),
+        ("CAST(F AS float(24))", "CAST(F AS float4)", witness),
+        ("CAST(R AS real)", "CAST(R AS real)", Eq),
+        ("CAST(R AS float)", "CAST(R AS double precision)", Eq),
+        (
+            "!INSERT INTO dbo.M (Id, R) SELECT Id, F FROM dbo.M;",
+            "!INSERT INTO M (Id, R) SELECT Id, F FROM M;",
+            witness,
+        ),
+        (
+            "!CREATE PROCEDURE dbo.p @x float AS UPDATE dbo.M SET R = @x;",
+            "!CREATE PROCEDURE p(x double precision) LANGUAGE plpgsql AS $$ BEGIN UPDATE M SET R = x; END $$;",
+            witness,
+        ),
+        (
+            "!CREATE PROCEDURE dbo.p @x float AS DECLARE @v real; SET @v = @x; UPDATE dbo.M SET R = @v;",
+            "!CREATE PROCEDURE p(x double precision) LANGUAGE plpgsql AS $$ DECLARE v real; BEGIN v := x; UPDATE M SET R = v; END $$;",
+            witness,
+        ),
+    ]);
+    check(&cases, Dialect::Postgres);
+}
+
+/// A value whose type is not known may be a double: going to a single it is
+/// not equal under ASM-UNTYPED-CAST. Within T-SQL the same text stays equal.
+#[test]
+fn unknown_to_single() {
+    let (a, b) = (
+        "!SELECT CAST(x AS real) FROM t;",
+        "!SELECT CAST(x AS real) FROM t;",
+    );
+    let r = run(a, b, Dialect::Postgres, false);
+    assert_eq!(r.verdict(), Verdict::Unknown, "{:?}", r.findings);
+    let same = |s: &str| {
+        let side = || Artifact::new("a.sql", Dialect::Tsql, s);
+        diff(&side(), &side(), &Options::default()).verdict()
+    };
+    assert_eq!(same("SELECT CAST(x AS real) FROM t;"), Verdict::Equal);
+}
