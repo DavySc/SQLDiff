@@ -513,3 +513,43 @@ fn an_index_predicate_reading_the_column_is_not_shown_equal() {
     shown_equal("date", "date", a, b);
     not_proven("datetime", "date", a, b);
 }
+
+/// Issue #535 item 3: where one column accepts values the other rejects,
+/// reading it rests on the stored values staying within both types
+/// (ASM-COLUMN-RANGE), as the table comparison says of the pair.
+#[test]
+fn a_wider_column_names_the_range_assumption() {
+    let _ci = ci_collation_scope(true);
+    let named = |r: &Report| r.assumptions.iter().any(|a| a.id == "ASM-COLUMN-RANGE");
+    for (ms, pg) in [
+        ("int", "bigint"),
+        ("tinyint", "smallint"),
+        ("varchar(5)", "varchar(10)"),
+        ("decimal(10, 2)", "numeric(12, 2)"),
+        ("money", "numeric(19, 4)"),
+        ("date", "date"),
+    ] {
+        for (a, b) in [
+            SELECT,
+            (
+                "SELECT Id FROM dbo.M WHERE Mix IS NULL;",
+                "SELECT Id FROM M WHERE Mix IS NULL;",
+            ),
+            (
+                "UPDATE dbo.M SET Mix = NULL WHERE Id = 1;",
+                "UPDATE M SET Mix = NULL WHERE Id = 1;",
+            ),
+        ] {
+            let r = shown_equal(ms, pg, a, b);
+            assert!(named(&r), "{ms}/{pg} {a}: {:?}", r.assumptions);
+        }
+        // A statement that does not touch the column does not rest on it.
+        let r = shown_equal(ms, pg, "SELECT Id, N FROM dbo.M;", "SELECT Id, N FROM M;");
+        assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
+    }
+    // Columns that store the same values: nothing to assume.
+    for (ms, pg) in [("int", "integer"), ("varchar(5)", "varchar(5)")] {
+        let r = shown_equal(ms, pg, SELECT.0, SELECT.1);
+        assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
+    }
+}

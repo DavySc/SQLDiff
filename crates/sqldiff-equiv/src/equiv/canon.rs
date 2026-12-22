@@ -1565,9 +1565,11 @@ impl<'a> Canon<'a> {
     /// `date` one has the same term). A column only one catalog types is
     /// left as it is. A pair equal under ASM-FRACTIONAL-SECONDS (7 digits
     /// against 6) or ASM-DATETIME-TICK (`datetime` against `timestamp(3)`)
-    /// records it. Where the statement itself does what such an assumption
-    /// says no value does (`Break`), the reason is kept for `take_breaks`.
-    /// Only T-SQL against PostgreSQL. Clears the columns recorded.
+    /// records it, and so does a pair where one column accepts values the
+    /// other rejects (ASM-COLUMN-RANGE). Where the statement itself does what
+    /// a time assumption says no value does (`Break`), the reason is kept for
+    /// `take_breaks`. Only T-SQL against PostgreSQL. Clears the columns
+    /// recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
         let peer = self.peer?;
@@ -1677,6 +1679,14 @@ impl<'a> Canon<'a> {
                                 if pair.asms.contains(&rests_on) {
                                     self.assume(rests_on);
                                 }
+                            }
+                            // One side's column accepts values the other's
+                            // rejects (`bigint` against `int`, a longer
+                            // `varchar`, `infinity`): reading it rests on the
+                            // stored values staying within both types, as the
+                            // table comparison says of the pair.
+                            if pair.wider.is_some() {
+                                self.assume(super::table::asm::COLUMN_RANGE);
                             }
                             continue;
                         }
