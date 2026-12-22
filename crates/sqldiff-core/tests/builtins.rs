@@ -219,7 +219,9 @@ fn datepart_below_a_second() {
         ("DATEPART(millisecond, T)", &ms("T"), Eq(&[])),
         ("DATEPART(ms, T6)", &ms("T6"), Eq(&[])),
         ("DATEPART(microsecond, T0)", &mcs("T0"), Eq(&[])),
-        ("DATEPART(mcs, Sd)", &mcs("Sd"), Eq(&[])),
+        // `Sd` is smalldatetime against timestamp(0), which keeps seconds:
+        // the column pair refuses it, not DATEPART.
+        ("DATEPART(mcs, Sd)", &mcs("Sd"), NotEq),
         (
             "DATEPART(ms, CAST(Day AS datetime2(3)))",
             &ms("CAST(Day AS timestamp(3))"),
