@@ -379,10 +379,18 @@ fn not_whole(t: Ty) -> Ty {
 ///   unknown type may have a fraction, so integers beside one are untyped
 ///   as a whole.
 /// - Integers take the widest width.
+/// - Beside a value of unknown type that is not a NULL constant, a type that
+///   is not a number is no type at all.
 fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
     let first = first?;
     if !first.is_numeric() {
-        return Some(first);
+        // A value of unknown type (not a NULL constant) may be of any type:
+        // the whole has no known type, so what stores it says so
+        // (ASM-UNTYPED-STORE) rather than take the first type for all.
+        let unknown = |(t, ty): &(Term, Option<Ty>)| {
+            ty.is_none() && t.atom() != Some("null") && !t.is("null")
+        };
+        return (!vals.iter().any(unknown)).then_some(first);
     }
     let mut tys = Vec::new();
     for (t, ty) in vals {

@@ -775,6 +775,34 @@ fn a_case_has_the_type_of_its_else() {
         witness,
     ));
     check(&cases, Dialect::Postgres);
+    // A result of unknown type that is not NULL may be of any type (a
+    // datetime read as text is 'May  6 2022  7:08AM' in SQL Server): the
+    // CASE or COALESCE has no type, and the store names ASM-UNTYPED-STORE.
+    for set in [
+        "S = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE '20220101' END",
+        "S = CASE WHEN Q = 1 THEN '20220101' ELSE (SELECT x FROM Nope) END",
+        "S = CASE WHEN Q = 1 THEN NULL WHEN Q = 2 THEN (SELECT x FROM Nope) ELSE S END",
+        "S = COALESCE((SELECT x FROM Nope), 'x')",
+        "S = COALESCE(S, (SELECT x FROM Nope))",
+        "T = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE T END",
+    ] {
+        let (a, b) = update(set);
+        let r = run(&a, &b, Dialect::Postgres, true);
+        assert!(
+            r.assumptions.iter().any(|x| x.id == "ASM-UNTYPED-STORE"),
+            "{set}: {:?} {:?}",
+            r.verdict(),
+            r.assumptions
+        );
+    }
+    // All results typed (a NULL aside): no such assumption.
+    let (a, b) = update("S = CASE WHEN Q = 1 THEN NULL ELSE S END");
+    let r = run(&a, &b, Dialect::Postgres, true);
+    assert!(
+        r.assumptions.iter().all(|x| x.id != "ASM-UNTYPED-STORE"),
+        "{:?}",
+        r.assumptions
+    );
 }
 
 /// A value whose type is not known may be a double: going to a single it is
