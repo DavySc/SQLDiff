@@ -401,6 +401,16 @@ fn datediff_of_an_hour_or_less() {
             &s("T7", "T"),
             Eq(&["ASM-FRACTIONAL-SECONDS"]),
         ),
+        (
+            "DATEDIFF(ms, T7, T6)",
+            &ms("T7", "T6"),
+            Eq(&["ASM-FRACTIONAL-SECONDS"]),
+        ),
+        (
+            "DATEDIFF(day, T7, T)",
+            "(CAST(T AS date) - CAST(T7 AS date))",
+            Eq(&["ASM-FRACTIONAL-SECONDS"]),
+        ),
         ("DATEDIFF(millisecond, T, T6)", &ms("T", "T6"), Eq(&[])),
         ("DATEDIFF(ms, Day, T0)", &ms("Day", "T0"), Eq(&[])),
         ("DATEDIFF(ms, Day, Sd)", &ms("Day", "Sd"), NotEq),

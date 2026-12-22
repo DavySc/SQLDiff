@@ -374,3 +374,79 @@ fn datetime_against_timestamp_3_names_the_assumption() {
     );
     assert!(!named(&r), "{:?}", r.assumptions);
 }
+
+/// Issue #536: a `datetime2(7)` or `time(7)` parameter or return value is a
+/// 6-digit one in PostgreSQL, so it names ASM-FRACTIONAL-SECONDS in a
+/// conversion check and is not shown equal in a diff. A column pair is not
+/// what says so: the statements touch no such column.
+#[test]
+fn seven_digit_parameters_and_returns() {
+    let proc = |t: &str, body: &str| {
+        format!("CREATE PROCEDURE dbo.p @p {t}\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  {body}\nEND\n")
+    };
+    let pg = |t: &str, body: &str| {
+        format!("CREATE PROCEDURE p(p_p {t}) LANGUAGE plpgsql AS $$\nBEGIN\n  {body}\nEND;\n$$;\n")
+    };
+    let at =
+        |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('milliseconds', CAST({v} AS timestamp)))");
+    let datediff = format!(
+        "UPDATE M SET N = CAST(({} - {}) * 1000 AS integer);",
+        at("T"),
+        at("p_p")
+    );
+    let cases = [
+        (
+            "datetime2(7)",
+            "timestamp",
+            "UPDATE dbo.M SET N = DATEDIFF(ms, @p, T);",
+            datediff.as_str(),
+        ),
+        (
+            "datetime2",
+            "timestamp(6)",
+            "DELETE FROM dbo.M WHERE T < @p;",
+            "DELETE FROM M WHERE T < p_p;",
+        ),
+    ];
+    for (ms_ty, pg_ty, a, b) in cases {
+        let (a, b) = (proc(ms_ty, a), pg(pg_ty, b));
+        {
+            let _ci = ci_collation_scope(true);
+            let r = shown_equal("int", "integer", &a, &b);
+            assert!(
+                r.assumptions
+                    .iter()
+                    .any(|a| a.id == "ASM-FRACTIONAL-SECONDS"),
+                "{a}: {:?}",
+                r.assumptions
+            );
+        }
+        assert!(!equal(&run("int", "integer", &a, &b)), "{a}");
+    }
+    // 6 digits or fewer: nothing to assume.
+    let _ci = ci_collation_scope(true);
+    let r = shown_equal(
+        "int",
+        "integer",
+        &proc("datetime2(6)", "DELETE FROM dbo.M WHERE T < @p;"),
+        &pg("timestamp(6)", "DELETE FROM M WHERE T < p_p;"),
+    );
+    assert!(
+        r.assumptions
+            .iter()
+            .all(|a| a.id != "ASM-FRACTIONAL-SECONDS"),
+        "{:?}",
+        r.assumptions
+    );
+    // The return type of a function.
+    let a = "CREATE FUNCTION dbo.f (@d date) RETURNS datetime2(7) AS\nBEGIN\n  RETURN CAST(@d AS datetime2(7));\nEND\n";
+    let b = "CREATE FUNCTION f(p_d date) RETURNS timestamp LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN CAST(p_d AS timestamp);\nEND;\n$$;\n";
+    let r = shown_equal("int", "integer", a, b);
+    assert!(
+        r.assumptions
+            .iter()
+            .any(|a| a.id == "ASM-FRACTIONAL-SECONDS"),
+        "{:?}",
+        r.assumptions
+    );
+}

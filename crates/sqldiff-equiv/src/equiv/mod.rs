@@ -4788,6 +4788,12 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
         {
             out.assume(asm::make(call::asms::PARAM_TYPMOD));
         }
+        seven_digits(
+            (ua.dialect, x.ty),
+            (ub.dialect, y.ty),
+            &format!("parameter {}", i + 1),
+            out,
+        );
         let bits = matches!((x.ty, y.ty), (Some(tx), Some(ty)) if bit_bool(tx, ty));
         match (&x.default, &y.default) {
             (Some(dx), Some(dy))
@@ -4812,6 +4818,12 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
             ));
         }
     }
+    seven_digits(
+        (ua.dialect, ua.returns),
+        (ub.dialect, ub.returns),
+        "the return value",
+        out,
+    );
     match (ua.returns, ub.returns) {
         (Some(x), Some(y)) if bit_bool(x, y) => {}
         (Some(x), Some(y)) if x.fam != y.fam => out.unknown_reasons.push(format!(
@@ -4823,6 +4835,36 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
             "Returned values fit the shorter of the declared return types",
         )),
         _ => {}
+    }
+}
+
+/// A parameter or return value typed `datetime2(7)` or `time(7)` in T-SQL,
+/// which PostgreSQL keeps with 6 fraction digits whatever typmod it writes:
+/// the routine then rests on ASM-FRACTIONAL-SECONDS in a conversion check,
+/// and in a diff it is not shown equivalent, as for a column pair or a local
+/// variable of those types (issue #536).
+fn seven_digits(
+    x: (Dialect, Option<schema::Ty>),
+    y: (Dialect, Option<schema::Ty>),
+    what: &str,
+    out: &mut Outcome,
+) {
+    let (t, p) = match (x.0, y.0) {
+        (Dialect::Tsql, Dialect::Postgres) => (x.1, y.1),
+        (Dialect::Postgres, Dialect::Tsql) => (y.1, x.1),
+        _ => return,
+    };
+    let (Some(t), Some(p)) = (t, p) else { return };
+    let time = |f| matches!(f, schema::Fam::Timestamp | schema::Fam::Time);
+    if !(time(t.fam) && t.fam == p.fam && t.len == Some(7)) {
+        return;
+    }
+    if compare::ci_collation() {
+        out.assume(asm::make(table::asm::FRACTIONAL_SECONDS));
+    } else {
+        out.unknown_reasons.push(format!(
+            "{what} keeps 7 fraction digits of the seconds in SQL Server and 6 in PostgreSQL, so 00:00:00.1111111 is passed differently"
+        ));
     }
 }
 
