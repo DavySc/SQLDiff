@@ -1204,6 +1204,12 @@ proof = "engine"
 sites = ["sqldiff-draft/src/tsql.rs"]
 
 [[rule]]
+id = "tsql.table.collate-database-default"
+kind = "converter"
+proof = "engine"
+sites = ["sqldiff-draft/src/tsql.rs"]
+
+[[rule]]
 id = "tsql.table.column-option-dropped"
 kind = "converter"
 proof = "engine"

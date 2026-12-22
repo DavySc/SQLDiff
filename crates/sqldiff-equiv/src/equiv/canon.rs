@@ -2110,6 +2110,15 @@ impl<'a> Canon<'a> {
                     }
                 }
                 let dst = Ty::from_type(ty, self.d, true);
+                if self.d == Dialect::Postgres
+                    && dst.fam == Fam::Int
+                    && dst.len == Some(32)
+                    && ty.args.is_empty()
+                {
+                    if let Some(t) = self.pg_unit_diff(x)? {
+                        return Ok(t);
+                    }
+                }
                 // A string literal cast to a type whose conversion is modelled
                 // stands for the value it converts to ('12' as int is 12 on
                 // every engine); one that may round, fail or depend on
@@ -3549,26 +3558,34 @@ impl<'a> Canon<'a> {
                     Expr::Str(f) => Some(f.as_str()),
                     _ => None,
                 };
-                let date_only = match first_ty.map(|t| t.fam) {
-                    Some(Fam::Date) => Some(true),
-                    Some(Fam::Timestamp) => Some(false),
-                    _ => None,
-                };
-                match (fmt, date_only) {
-                    // Only the formats a T-SQL style prints, of the input
-                    // types it prints them for.
-                    (Some(f), Some(dt))
-                        if STYLES.iter().any(|&(st, fm, _)| {
-                            fm == f && style_format(dt, st).is_some_and(|x| x.0 == f)
-                        }) =>
-                    {
-                        let width = STYLES.iter().find(|x| x.1 == f).map(|x| x.2);
+                // Only the formats a T-SQL style prints, of the input types
+                // it prints them for. The fraction formats of styles 21 and
+                // 121 are taken of a timestamp only, whatever its precision:
+                // the term is PostgreSQL's to_char, and the T-SQL side makes
+                // it only where its own type prints the same digits.
+                let width = fmt.zip(first_ty).and_then(|(f, t)| {
+                    let ty = match t.fam {
+                        Fam::Date => StyleTy::Date,
+                        Fam::Timestamp => StyleTy::DateTime,
+                        _ => return None,
+                    };
+                    let listed = STYLES.iter().find(|&&(st, fm, _)| {
+                        fm == f && style_format(ty, st).is_some_and(|x| x.0 == f)
+                    });
+                    match listed {
+                        Some(x) => Some(x.2),
+                        None if t.fam == Fam::Timestamp => fraction_width(f),
+                        None => None,
+                    }
+                });
+                match (fmt, width) {
+                    (Some(f), Some(width)) => {
                         let x = args[0].0.clone();
                         (
                             n("datefmt", vec![a(f), x]),
                             Some(Ty {
                                 fam: Fam::VarChar,
-                                len: width,
+                                len: Some(width),
                                 scale: None,
                             }),
                         )
@@ -3642,7 +3659,29 @@ impl<'a> Canon<'a> {
             (Dialect::Tsql, "datediff", 3) => {
                 let part = args[0].0.clone();
                 let unit = part.kid(0).and_then(Term::atom).unwrap_or("");
-                if part.is("dpart") && matches!(unit, "day" | "dd" | "d") {
+                // Boundaries of an hour or less: proven only of operands whose
+                // type is exactly known (`unit_diff_operand`).
+                let time_unit = match unit {
+                    "hour" | "minute" | "second" => Some(unit),
+                    "millisecond" | "ms" => Some("millisecond"),
+                    _ => None,
+                };
+                let time_unit = match time_unit {
+                    Some(u)
+                        if part.is("dpart")
+                            && args[1..].iter().all(|x| {
+                                x.1.is_some_and(|t| matches!(t.fam, Fam::Date | Fam::Timestamp))
+                            })
+                            && self.unit_diff_operand(&c.args[1], u == "millisecond")?
+                            && self.unit_diff_operand(&c.args[2], u == "millisecond")? =>
+                    {
+                        Some(u)
+                    }
+                    _ => None,
+                };
+                if let Some(u) = time_unit {
+                    unit_diff(u, args[1].0.clone(), args[2].0.clone())
+                } else if part.is("dpart") && matches!(unit, "day" | "dd" | "d") {
                     (
                         n("daydiff", vec![args[1].0.clone(), args[2].0.clone()]),
                         Some(Ty {
@@ -3862,8 +3901,152 @@ impl<'a> Canon<'a> {
         })
     }
 
+    /// Whether the type the engine gives `e` is T-SQL's own, down to the
+    /// precision: a declared column or variable, an explicit conversion, or
+    /// DATEADD or ISNULL of one. COALESCE, CASE and other expressions carry
+    /// the type of one operand, which T-SQL may widen (datetime2(3) with
+    /// datetime2(7) is datetime2(7)).
+    fn declared_type(&mut self, e: &Expr) -> R<bool> {
+        Ok(match e {
+            Expr::Var(v) => !v.starts_with("@@"),
+            // A column read through a derived table or a CTE (`sub:`, `rec:`)
+            // has the type the engine inferred for its expression: only a
+            // column of a catalog table, or a variable, is declared.
+            Expr::Name(p) => {
+                let t = self.resolve(p)?.0;
+                let catalog = || {
+                    let table = t.kid(0)?.atom()?;
+                    let col = t.kid(1)?.atom()?;
+                    if self.sub_bits.contains_key(table) {
+                        return None;
+                    }
+                    self.col_ty(table, col).0
+                };
+                t.is("sym") || t.is("col") && catalog().is_some()
+            }
+            Expr::Cast(..) => true,
+            Expr::Call(c) if c.name.len() == 1 && !c.over => {
+                match (lc(&c.name[0]).as_str(), c.args.len()) {
+                    ("convert", 2) => true,
+                    ("dateadd", 3) => self.declared_type(&c.args[2])?,
+                    ("isnull", 2) => self.declared_type(&c.args[0])?,
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether a T-SQL DATEDIFF operand of hours or less has exactly the
+    /// value the PostgreSQL side compares: a declared column or variable, a
+    /// CAST, two-argument CONVERT or DATEADD of one (or of a literal), or a
+    /// clock read. ISNULL, COALESCE, CASE and everything else may be rounded
+    /// or widened in a way the term does not show. For milliseconds
+    /// (`ticks`) no part of it may be a datetime, whose 1/300 s ticks
+    /// DATEDIFF reads and `CAST(… AS datetime2)` keeps; GETDATE() and
+    /// CURRENT_TIMESTAMP are datetime.
+    fn unit_diff_operand(&mut self, e: &Expr, ticks: bool) -> R<bool> {
+        let exact = |t: Ty| {
+            t.is_string() || t.fam == Fam::Date || t.fam == Fam::Timestamp && t.scale != Some(300)
+        };
+        let target = |ty: &Type| !ticks || exact(Ty::from_type(ty, Dialect::Tsql, true));
+        Ok(match e {
+            Expr::Var(_) | Expr::Name(_) => {
+                self.declared_type(e)? && (!ticks || self.expr(e)?.1.is_some_and(exact))
+            }
+            Expr::Str(_) => true,
+            Expr::Cast(x, ty) => target(ty) && self.unit_diff_operand(x, ticks)?,
+            Expr::Special(s) => !ticks && s == "CURRENT_TIMESTAMP",
+            Expr::Call(c) if c.name.len() == 1 && !c.over => {
+                match (lc(&c.name[0]).as_str(), c.args.len()) {
+                    ("sysdatetime", 0) => true,
+                    ("getdate", 0) => !ticks,
+                    ("convert", 2) => {
+                        convert_target(&c.args[0]).is_some_and(|ty| target(&ty))
+                            && self.unit_diff_operand(&c.args[1], ticks)?
+                    }
+                    ("dateadd", 3) => self.unit_diff_operand(&c.args[2], ticks)?,
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// PostgreSQL's form of DATEDIFF of hours or less, exactly as the
+    /// converter writes it under its `CAST(… AS integer)`: the difference of
+    /// the two values' epoch seconds, each truncated to the unit, over 3600,
+    /// over 60, as it is, or times 1000 (eval/builtins/2026-12-21-datediff).
+    /// The operands of each `CAST(… AS timestamp)` must be a date or a
+    /// timestamp without time zone, which the cast leaves as they are, so the
+    /// term holds them without it. `None` for any other expression.
+    fn pg_unit_diff(&mut self, e: &Expr) -> R<Option<(Term, Option<Ty>)>> {
+        let num = |e: &Expr, v: &str| matches!(e, Expr::Num(n) if n == v);
+        let (diff, unit) = match e {
+            Expr::Bin(o, l, r) if o == "/" && num(r, "3600") => (l.as_ref(), "hour"),
+            Expr::Bin(o, l, r) if o == "/" && num(r, "60") => (l.as_ref(), "minute"),
+            Expr::Bin(o, l, r) if o == "*" && num(r, "1000") => (l.as_ref(), "millisecond"),
+            _ => (e, "second"),
+        };
+        let field = if unit == "millisecond" {
+            "milliseconds"
+        } else {
+            unit
+        };
+        // EXTRACT(EPOCH FROM date_trunc('field', CAST(v AS timestamp))): v.
+        fn at<'e>(e: &'e Expr, field: &str) -> Option<&'e Expr> {
+            let Expr::Extract(f, x) = e else { return None };
+            let Expr::Call(c) = x.as_ref() else {
+                return None;
+            };
+            let plain = f.eq_ignore_ascii_case("EPOCH")
+                && c.name.len() == 1
+                && c.name[0].eq_ignore_ascii_case("date_trunc")
+                && c.args.len() == 2
+                && !c.over
+                && !c.distinct
+                && !c.star
+                && c.order.is_empty()
+                && !c.within_group;
+            match (plain, c.args.first(), c.args.get(1)) {
+                (true, Some(Expr::Str(s)), Some(Expr::Cast(v, ty)))
+                    if s == field
+                        && ty.name.eq_ignore_ascii_case("TIMESTAMP")
+                        && ty.args.is_empty() =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            }
+        }
+        let Expr::Bin(o, later, earlier) = diff else {
+            return Ok(None);
+        };
+        let (true, Some(y), Some(x)) = (o == "-", at(later, field), at(earlier, field)) else {
+            return Ok(None);
+        };
+        // Lowered again when this is not the form: a table they read must
+        // keep its occurrence number.
+        let seen = self.seen_tables.clone();
+        let (x, xty) = self.expr(x)?;
+        let (y, yty) = self.expr(y)?;
+        if [xty, yty]
+            .iter()
+            .all(|t| t.is_some_and(|t| matches!(t.fam, Fam::Date | Fam::Timestamp)))
+        {
+            return Ok(Some(unit_diff(unit, x, y)));
+        }
+        self.seen_tables = seen;
+        Ok(None)
+    }
+
     /// T-SQL CONVERT(varchar(n) / nvarchar(n), x, style) of a date or
-    /// date-time `x`, for the styles `style_format` knows.
+    /// date-time `x`, for the styles `style_format` knows. Styles 21 and 121
+    /// print x's fraction digits, and styles 20, 120 and 108 print a date
+    /// and a date-time differently, so they need x's declared type
+    /// (`declared_type`, or a clock read for the latter three); without it
+    /// they are not proven. Styles 23, 102, 111 and 112 print the date part
+    /// alone of either.
     fn tsql_convert_style(&mut self, c: &Call) -> R<Option<(Term, Option<Ty>)>> {
         if let (Some(ty), Expr::Str(text), Expr::Num(style)) =
             (convert_target(&c.args[0]), &c.args[1], &c.args[2])
@@ -3897,12 +4080,28 @@ impl<'a> Canon<'a> {
             _ => None,
         };
         let x = self.expr(&c.args[1])?;
-        let date_only = match x.1.map(|t| t.fam) {
-            Some(Fam::Date) => true,
-            Some(Fam::Timestamp) => false,
+        let of = match x.1 {
+            Some(t) if t.fam == Fam::Date => StyleTy::Date,
+            Some(t) if t.fam == Fam::Timestamp => match t.scale {
+                Some(300) => StyleTy::DateTime,
+                Some(60) => StyleTy::SmallDateTime,
+                _ => StyleTy::DateTime2(t.len),
+            },
             _ => return Ok(None),
         };
-        let Some((fmt, width)) = style.and_then(|st| style_format(date_only, st)) else {
+        // Styles 20, 120 and 108 print a date and a date-time differently,
+        // and COALESCE or CASE over both is a date-time in T-SQL whatever
+        // operand the engine's type came from: they need x's declared type
+        // too, or a clock read, which is always a date-time.
+        let needs_declared = match style {
+            Some(21 | 121) => true,
+            Some(20 | 120 | 108) => !x.0.is("time"),
+            _ => false,
+        };
+        if needs_declared && !self.declared_type(&c.args[1])? {
+            return Ok(None);
+        }
+        let Some((fmt, width)) = style.and_then(|st| style_format(of, st)) else {
             return Ok(None);
         };
         let v = (
@@ -8376,13 +8575,62 @@ const STYLES: &[(u32, &str, u32)] = &[
     (108, "HH24:MI:SS", 8),
 ];
 
-/// The to_char format and text length of CONVERT(varchar, x, style), for a
-/// date (`date_only`) or a date-time (datetime, datetime2, smalldatetime).
-/// A date prints only its date part, also in styles 20 and 120; a time-only
-/// style of a date is an error in T-SQL. Shared with the converter.
-pub fn style_format(date_only: bool, style: u32) -> Option<(&'static str, u32)> {
+/// Styles 21 and 121 of datetime2(1) to datetime2(6): the to_char formats
+/// with that many fraction digits, `.FF1` first.
+const FRACTION_FORMATS: [&str; 6] = [
+    "YYYY-MM-DD HH24:MI:SS.FF1",
+    "YYYY-MM-DD HH24:MI:SS.FF2",
+    "YYYY-MM-DD HH24:MI:SS.FF3",
+    "YYYY-MM-DD HH24:MI:SS.FF4",
+    "YYYY-MM-DD HH24:MI:SS.FF5",
+    "YYYY-MM-DD HH24:MI:SS.FF6",
+];
+
+/// Styles 21 and 121 of datetime and smalldatetime: three fraction digits.
+const MILLIS_FORMAT: &str = "YYYY-MM-DD HH24:MI:SS.MS";
+
+/// The text length of a date-time format with a fraction, as styles 21 and
+/// 121 print it.
+fn fraction_width(fmt: &str) -> Option<u32> {
+    if fmt == MILLIS_FORMAT {
+        return Some(23);
+    }
+    let p = FRACTION_FORMATS.iter().position(|f| *f == fmt)?;
+    Some(21 + p as u32)
+}
+
+/// The T-SQL type of CONVERT's operand, as far as its printed text needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleTy {
+    Date,
+    DateTime,
+    SmallDateTime,
+    /// datetime2(p): `p` fractional digits, `None` where not known.
+    DateTime2(Option<u32>),
+}
+
+/// The to_char format and text length of CONVERT(varchar, x, style), for x
+/// of type `ty`. Styles 20, 120, 23, 102, 111, 112 and 108 tell only a date
+/// from a date-time: a date prints only its date part, also in styles 20 and
+/// 120; a time-only style of a date is an error in T-SQL. Styles 21 and 121
+/// print the type's fraction digits (eval/builtins/2026-12-21-styles121:
+/// SQL Server 2022 against PostgreSQL 18, 468 pairs): three for datetime and
+/// smalldatetime, p for datetime2(p); datetime2(7) prints seven, more than
+/// PostgreSQL keeps, and an unknown precision has no format. Shared with the
+/// converter.
+pub fn style_format(ty: StyleTy, style: u32) -> Option<(&'static str, u32)> {
+    if matches!(style, 21 | 121) {
+        let fmt = match ty {
+            StyleTy::Date => return Some(("YYYY-MM-DD", 10)),
+            StyleTy::DateTime | StyleTy::SmallDateTime => MILLIS_FORMAT,
+            StyleTy::DateTime2(Some(0)) => return Some(("YYYY-MM-DD HH24:MI:SS", 19)),
+            StyleTy::DateTime2(Some(p)) => *FRACTION_FORMATS.get(p as usize - 1)?,
+            StyleTy::DateTime2(None) => return None,
+        };
+        return Some((fmt, fraction_width(fmt)?));
+    }
     let &(_, fmt, width) = STYLES.iter().find(|x| x.0 == style)?;
-    match (date_only, style) {
+    match (ty == StyleTy::Date, style) {
         (true, 20 | 120) => Some(("YYYY-MM-DD", 10)),
         (true, 108) => None,
         _ => Some((fmt, width)),
@@ -8391,6 +8639,19 @@ pub fn style_format(date_only: bool, style: u32) -> Option<(&'static str, u32)> 
 
 /// DATEPART's part names (and abbreviations) that have a PostgreSQL
 /// counterpart.
+/// DATEDIFF of `unit` (hour, minute, second, millisecond) from `x` to `y`:
+/// the unit boundaries crossed, an int. Not commutative.
+fn unit_diff(unit: &str, x: Term, y: Term) -> (Term, Option<Ty>) {
+    (
+        n("unitdiff", vec![a(unit), x, y]),
+        Some(Ty {
+            fam: Fam::Int,
+            len: Some(32),
+            scale: None,
+        }),
+    )
+}
+
 fn tsql_datepart(p: &str) -> Option<&'static str> {
     Some(match p.to_ascii_lowercase().as_str() {
         "year" | "yy" | "yyyy" => "year",

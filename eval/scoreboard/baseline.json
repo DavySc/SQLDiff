@@ -5,7 +5,7 @@
   "aw-oltp-db2i": 278,
   "aw-oltp-postgres": 879,
   "ola-db2i": 83,
-  "ola-postgres": 1348,
+  "ola-postgres": 1593,
   "sakila-db2i": 20,
   "sakila-postgres": 60,
   "wwi-dw-db2i": 120,
@@ -19,5 +19,5 @@
   "db2i": 85,
   "postgres": 135
  },
- "note": "Measured on main 726c85b9 plus the W3 pull request (2026-12-21): datetime columns equal to timestamp(3) under ASM-DATETIME-TICK (+20 aw-dw-postgres, +26 aw-oltp-postgres, +13 sakila-postgres). The other rises were already on main (the baseline was last raised at c1a051f). W0 hygiene (2026-12-22): wwi-samples-postgres 82 -> 75, a soundness fix (#510): a script's statement_timestamp() is the client message's start, not the statement's, so 7 units that assign SYSDATETIME() in a batch are not proven."
+ "note": "Measured on main 726c85b9 plus the W3 pull request (2026-12-21): datetime columns equal to timestamp(3) under ASM-DATETIME-TICK (+20 aw-dw-postgres, +26 aw-oltp-postgres, +13 sakila-postgres). The other rises were already on main (the baseline was last raised at c1a051f). 2026-12-22 (W4): ola-postgres 1348 -> 1593: DATEDIFF(second, \u2026) now converts, and the IF it sits in at DatabaseBackup.sql line 3354 no longer hides the 683 statements of its body (245 of them clean; total units 3,133 -> 3,815). W0 hygiene (2026-12-22): wwi-samples-postgres 82 -> 75, a soundness fix (#510): a script's statement_timestamp() is the client message's start, not the statement's, so 7 units that assign SYSDATETIME() in a batch are not proven."
 }

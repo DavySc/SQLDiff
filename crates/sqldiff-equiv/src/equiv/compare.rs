@@ -1039,6 +1039,7 @@ fn render_inner(t: &Term) -> String {
         "quoteident" => format!("quoted identifier {}", r(0)),
         "ceil" | "floor" | "sqrt" => format!("{}({})", t.head(), r(0)),
         "daydiff" => format!("days between {} and {}", r(0), r(1)),
+        "unitdiff" => format!("{} boundaries between {} and {}", r(0), r(1), r(2)),
         "time" => format!("time({})", r(0)),
         _ => t.to_string(),
     }
