@@ -1,0 +1,13 @@
+q n
+- -
+Q1 distinct first ids of 20 runs 19
+q n
+- -
+Q2 rows in place of 200 0
+q n nulls
+- - -----
+Q3 distinct keys of 200 200 0
+q v
+- -
+Q4 order 01000000-0000-0000-0000-000000000000
+Q4 order 00000000-0000-0000-0000-010000000000

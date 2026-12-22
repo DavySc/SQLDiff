@@ -116,7 +116,7 @@ pub mod asm {
     );
     pub const RANDOM_FRESH: (&str, &str) = (
         "ASM-RANDOM-FRESH",
-        "NEWID() and gen_random_uuid() are the same, and RAND() and random() (both without a seed) are the same: each evaluation draws a fresh value from the same range (a uniqueidentifier or uuid, a float in [0, 1)), and a RAND() is compared only in a statement that evaluates it once (T-SQL draws it once per statement, PostgreSQL's random() once per row)",
+        "NEWID() and gen_random_uuid() are the same, and RAND() and random() (both without a seed) are the same: each evaluation draws a fresh value from the same range (a uniqueidentifier or uuid, a float in [0, 1)), and a RAND() is compared only in a statement that evaluates it once (T-SQL draws it once per statement, PostgreSQL's random() once per row). Rows sorted by ORDER BY NEWID() and by ORDER BY gen_random_uuid() come in the same random order, although the two engines order a uniqueidentifier and a uuid differently",
     );
     pub const SYSDATETIME: (&str, &str) = (
         "ASM-TSQL-SYSDATETIME-PER-STATEMENT",
@@ -2964,7 +2964,9 @@ impl<'a> Canon<'a> {
 
     /// A fresh random value (`ASM-RANDOM-FRESH`). Each draw is numbered in
     /// the order the unit lowers it, so a draw never equals another draw of
-    /// the same side, and the two sides' draws pair in source order.
+    /// the same side, and the two sides' draws pair in source order. As a
+    /// whole ORDER BY key a uuid draw is a random order on both sides
+    /// (`order_terms`).
     fn fresh(&mut self, fam: Fam, kind: &str) -> (Term, Option<Ty>) {
         self.fresh_seq += 1;
         self.assume(asm::RANDOM_FRESH);
@@ -5758,6 +5760,18 @@ impl<'a> Canon<'a> {
         let mut v = Vec::new();
         for o in items {
             let (t, ty) = self.expr(&o.expr)?;
+            // ORDER BY NEWID() / gen_random_uuid(): a fresh value per row,
+            // never NULL, so the rows come in a random order whichever way
+            // the dialect orders a uuid (`ASM-RANDOM-FRESH`, which `fresh`
+            // has named). Only the call itself as the whole key.
+            let drawn = matches!(&o.expr, Expr::Call(c) if c.args.is_empty())
+                && t.is("fresh")
+                && t.kid(0).and_then(Term::atom) == Some("uuid");
+            if drawn {
+                let dir = a(if o.desc { "desc" } else { "asc" });
+                v.push(n("ord", vec![t, dir, a("n/a")]));
+                continue;
+            }
             let nulls_first = o.nulls_first.unwrap_or(match self.d {
                 // T-SQL: NULL is the lowest value. PostgreSQL and Db2 for i: the highest
                 // (fact V19, Db2 for i part not checked on a real system).
