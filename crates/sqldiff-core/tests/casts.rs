@@ -746,6 +746,37 @@ fn double_to_single() {
     check(&cases, Dialect::Postgres);
 }
 
+/// Issue #526: a CASE takes its type from its ELSE too. With every THEN a
+/// NULL, a float or decimal ELSE stored in an integer is truncated by SQL
+/// Server and rounded by PostgreSQL (Q = 2, F = 1.5 stores 1 and 2), not a
+/// value of unknown type under ASM-UNTYPED-STORE.
+#[test]
+fn a_case_has_the_type_of_its_else() {
+    let witness = Diff("equiv.cast-rounding");
+    let updates = [
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE F END", witness),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE D END", witness),
+        (
+            "Q = CASE Q WHEN 1 THEN NULL WHEN 2 THEN NULL ELSE F END",
+            witness,
+        ),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE B END", Eq),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE FLOOR(F) END", Eq),
+        ("Q = CASE WHEN Q = 1 THEN F ELSE NULL END", witness),
+    ];
+    let owned: Vec<_> = updates.iter().map(|(s, w)| (update(s), *w)).collect();
+    let mut cases: Vec<_> = owned
+        .iter()
+        .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    cases.push((
+        "!UPDATE dbo.M SET Q = IIF(Q = 1, NULL, F) WHERE Id = 1;",
+        "!UPDATE M SET Q = CASE WHEN Q = 1 THEN NULL ELSE F END WHERE Id = 1;",
+        witness,
+    ));
+    check(&cases, Dialect::Postgres);
+}
+
 /// A value whose type is not known may be a double: going to a single it is
 /// not equal under ASM-UNTYPED-CAST. Within T-SQL the same text stays equal.
 #[test]

@@ -2497,7 +2497,6 @@ impl<'a> Canon<'a> {
                     }
                     None => kids.push(a("-")),
                 }
-                let mut ty = None;
                 let mut conds = Vec::new();
                 let mut vals = Vec::new();
                 for (w, t) in whens {
@@ -2506,9 +2505,7 @@ impl<'a> Canon<'a> {
                     } else {
                         self.cond(w)?.0
                     });
-                    let (t, tty) = self.expr(t)?;
-                    ty = ty.or(tty);
-                    vals.push((t, tty));
+                    vals.push(self.expr(t)?);
                 }
                 if let Some(e) = els {
                     vals.push(self.expr(e)?);
@@ -2516,6 +2513,9 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
+                // The first typed result, the ELSE included: a CASE whose
+                // THEN results are all NULL has its ELSE's type (#526).
+                let ty = vals.iter().find_map(|v| v.1);
                 let ty = self.widen_float(branches_ty(ty, &vals), &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
