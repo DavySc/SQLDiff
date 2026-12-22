@@ -1,13 +1,13 @@
 {
  "clean_units": {
   "aw-dw-db2i": 20,
-  "aw-dw-postgres": 133,
+  "aw-dw-postgres": 153,
   "aw-oltp-db2i": 278,
-  "aw-oltp-postgres": 853,
+  "aw-oltp-postgres": 879,
   "ola-db2i": 83,
   "ola-postgres": 1348,
   "sakila-db2i": 20,
-  "sakila-postgres": 47,
+  "sakila-postgres": 60,
   "wwi-dw-db2i": 120,
   "wwi-dw-postgres": 631,
   "wwi-oltp-db2i": 800,
@@ -19,5 +19,5 @@
   "db2i": 85,
   "postgres": 135
  },
- "note": "Measured on main 928ccb25 plus the W0 hygiene fixes (2026-12-21). Raised to today's numbers: aw-oltp-db2i 80 -> 278, wwi-dw-db2i 101 -> 120, wwi-oltp-db2i 704 -> 800, wwi-samples-db2i 28 -> 30, wwi-oltp-postgres 5163 -> 5167 (gains merged since 2026-11-13 that the gate did not protect). wwi-samples-postgres stays 75: main measures 82, and the #510 soundness fix (a script's statement_timestamp() is the client message's start, not the statement's) moves 7 units that assign SYSDATETIME() in a batch from clean to not proven."
+ "note": "Measured on main 726c85b9 plus the W3 pull request (2026-12-21): datetime columns equal to timestamp(3) under ASM-DATETIME-TICK (+20 aw-dw-postgres, +26 aw-oltp-postgres, +13 sakila-postgres). The other rises were already on main (the baseline was last raised at c1a051f). W0 hygiene (2026-12-22): wwi-samples-postgres 82 -> 75, a soundness fix (#510): a script's statement_timestamp() is the client message's start, not the statement's, so 7 units that assign SYSDATETIME() in a batch are not proven."
 }
