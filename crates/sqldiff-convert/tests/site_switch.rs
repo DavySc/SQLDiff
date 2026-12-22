@@ -167,6 +167,12 @@ const REDUNDANT: &[&str] = &[
 /// Sites whose recorded reads are covered by others in every tree, by the
 /// condition described at the test.
 const DOMINATED: &[&str] = &[
+    // `column_pairs` reads both catalogs' types of the columns a statement
+    // touches. Its answer counts only where the two sides' terms are equal,
+    // and then each side has touched those columns itself: `col_ty` (or
+    // `written`) asked its own catalog for the same table, under its own
+    // side of the read set.
+    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@s.table(table).map_or_else(Vec::new, |t| {",
     "crates/sqldiff-core/src/bind/query.rs::lookup_table_silent@_ => match self.input.view.table(parts) {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::visible_star@b.derived.is_none() && self.schema.is_star_view(&lc(Self::base_table(&b.table)))",
     "crates/sqldiff-equiv/src/equiv/call.rs::switches@let pt = match pv.table(&pparts) {",

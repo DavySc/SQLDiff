@@ -11,6 +11,9 @@ const MS_DDL: &str = "CREATE TABLE dbo.t (id int NOT NULL PRIMARY KEY, [minute] 
 const PG_DDL: &str = "CREATE TABLE t (id integer NOT NULL PRIMARY KEY, minute integer NULL, day integer NULL, dt timestamp(3) NULL, sd timestamp(0) NULL, a date NULL, b date NULL, n integer NULL);";
 
 fn equal(a: &str, b: &str) -> bool {
+    // As a conversion check: `datetime` against `timestamp(3)` is one column
+    // only there (ASM-DATETIME-TICK).
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     let opts = Options {
         catalog_a: vec![Artifact::new("catalog.sql", Dialect::Tsql, MS_DDL)],
         catalog_b: vec![Artifact::new("catalog.sql", Dialect::Postgres, PG_DDL)],
@@ -62,7 +65,10 @@ fn whole_units_on_datetime_and_smalldatetime() {
         "UPDATE dbo.t SET dt = DATEADD(second, 7, dt) WHERE id = 1;",
         "UPDATE t SET dt = (dt + make_interval(secs => 7)) WHERE id = 1;"
     ));
-    assert!(equal(
+    // `smalldatetime` against `timestamp(0)` is a column pair the table
+    // comparison calls a difference (seconds are kept), so a statement that
+    // reads or writes it is not shown equal.
+    assert!(!equal(
         "UPDATE dbo.t SET sd = DATEADD(minute, 5, sd) WHERE id = 1;",
         "UPDATE t SET sd = (sd + make_interval(mins => 5)) WHERE id = 1;"
     ));

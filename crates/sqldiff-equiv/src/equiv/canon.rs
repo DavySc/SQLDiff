@@ -433,6 +433,12 @@ pub struct Canon<'a> {
     /// an unqualified PostgreSQL call may then be the conversion of a T-SQL
     /// `dbo` function (`user_fn`).
     pub other: Option<Dialect>,
+    /// The other side's catalog, when the statement is compared with one of
+    /// another dialect: see `column_pairs`.
+    pub peer: Option<&'a Schema>,
+    /// The catalog columns (table, column) the statement reads or writes,
+    /// while `peer` is set.
+    touched: std::cell::RefCell<BTreeSet<(String, String)>>,
     /// Lowering a WHERE, ON or HAVING predicate (`pred`): the optimizer
     /// orders its terms, so the operands of its AND / OR are sorted
     /// (`binary`). Everywhere else (IF, WHILE, CASE, SET, RETURN, VALUES,
@@ -464,6 +470,9 @@ pub struct Canon<'a> {
     /// member is lowered (`size_bound`): table, column, bound.
     rec_bounds: Vec<(String, String, Bound)>,
 }
+
+/// In `Canon::touched`: every column of the table (a `*`).
+const ALL_COLUMNS: &str = "*";
 
 /// A common table expression in scope while a statement is lowered.
 #[derive(Debug, Clone)]
@@ -829,6 +838,8 @@ impl<'a> Canon<'a> {
             known_bytes: Vec::new(),
             stored_values: false,
             other: None,
+            peer: None,
+            touched: Default::default(),
             in_pred: false,
             listed: None,
             names: Vec::new(),
@@ -865,6 +876,7 @@ impl<'a> Canon<'a> {
         self.seen_tables.clear();
         self.excluded = None;
         self.names.clear();
+        self.touched.get_mut().clear();
         self.output = None;
         self.rows = false;
     }
@@ -1151,9 +1163,167 @@ impl<'a> Canon<'a> {
             .table(Self::base_table(table))
             .and_then(|t| t.column(col))
         {
-            Some(c) => (Some(c.ty), Some(c.not_null)),
+            Some(c) => {
+                self.touch(table, col);
+                (Some(c.ty), Some(c.not_null))
+            }
             None => (None, None),
         }
+    }
+
+    fn touch(&self, table: &str, col: &str) {
+        if self.peer.is_some() {
+            self.touched
+                .borrow_mut()
+                .insert((Self::base_table(table).to_string(), col.to_string()));
+        }
+    }
+
+    /// Every column of the tables a `*` (of `qualifier`, when written) of
+    /// the current query reads.
+    fn touch_star(&self, qualifier: Option<&str>) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        if self.peer.is_none() {
+            return;
+        }
+        let want = qualifier.map(|q| {
+            let last = q.rsplit('.').next().unwrap_or(q);
+            lc(&sqldiff_syntax::ast::unquote(last))
+        });
+        for b in scope {
+            if b.derived.is_some() || want.as_ref().is_some_and(|w| *w != b.key) {
+                continue;
+            }
+            self.touch(&b.table, ALL_COLUMNS);
+        }
+    }
+
+    /// The columns the statement just lowered (to `term`) reads or writes,
+    /// against the other side's catalog. Where both catalogs know a column's
+    /// type, the pair is judged as the table comparison judges it
+    /// (`table::column_types`; the pairs it does not read that stay as they
+    /// were are `table::unread_pair`): a pair it does not show to store the same
+    /// values is returned as the reason the statement is not shown
+    /// equivalent, whatever its term says (a `datetime` column read as a
+    /// `date` one has the same term). A column only one catalog types is
+    /// left as it is. A pair equal under ASM-FRACTIONAL-SECONDS (7 digits
+    /// against 6) or ASM-DATETIME-TICK (`datetime` against `timestamp(3)`)
+    /// records it. Only T-SQL against PostgreSQL. Clears the columns
+    /// recorded.
+    pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
+        let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
+        let peer = self.peer?;
+        let tsql = match (self.d, self.other?) {
+            (Dialect::Tsql, Dialect::Postgres) => true,
+            (Dialect::Postgres, Dialect::Tsql) => false,
+            _ => return None,
+        };
+        // Columns the lowering wrote into the term without a lookup.
+        term.any(&|t| {
+            let at = match t.head() {
+                "col" => 0,
+                // `(image side table col)`.
+                "image" => 1,
+                _ => return false,
+            };
+            if let (Some(tab), Some(col)) = (
+                t.kid(at).and_then(Term::atom),
+                t.kid(at + 1).and_then(Term::atom),
+            ) {
+                cols.borrow_mut()
+                    .insert((Self::base_table(tab).to_string(), col.to_string()));
+            }
+            false
+        });
+        let mut cols = cols.into_inner();
+        // One lookup for every read of either catalog, so that it is one
+        // recorded site.
+        let known = |s: &Schema, table: &str| -> Vec<(String, Option<Type>)> {
+            s.table(table).map_or_else(Vec::new, |t| {
+                t.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.decl.clone()))
+                    .collect()
+            })
+        };
+        let starred: Vec<String> = cols
+            .iter()
+            .filter(|(_, c)| c == ALL_COLUMNS)
+            .map(|(t, _)| t.clone())
+            .collect();
+        for table in starred {
+            cols.remove(&(table.clone(), ALL_COLUMNS.to_string()));
+            for (col, _) in known(self.schema, &table) {
+                cols.insert((table.clone(), col));
+            }
+        }
+        // Each table of each catalog is read once: a `*` over a wide table
+        // touches every column.
+        type Decls = BTreeMap<String, Option<Type>>;
+        let mut read: BTreeMap<String, (Decls, Decls)> = BTreeMap::new();
+        let mut reasons = Vec::new();
+        for (table, col) in &cols {
+            let (ours, others) = read.entry(table.clone()).or_insert_with(|| {
+                (
+                    known(self.schema, table).into_iter().collect(),
+                    known(peer, table).into_iter().collect(),
+                )
+            });
+            let name = col.to_lowercase();
+            let (Some(Some(own)), Some(Some(theirs))) = (ours.get(&name), others.get(&name)) else {
+                continue;
+            };
+            let (t, p) = if tsql { (own, theirs) } else { (theirs, own) };
+            if super::table::unread_pair(t, p) {
+                continue;
+            }
+            let why = match (
+                super::table::catalog_type(t, Dialect::Tsql),
+                super::table::catalog_type(p, Dialect::Postgres),
+            ) {
+                (Some(t), Some(p)) => {
+                    let pair = super::table::column_types(&t, &p);
+                    match pair.diff {
+                        Some(d) => d.replace("{T}", "SQL Server").replace("{P}", "PostgreSQL"),
+                        None => {
+                            // What the types alone do not settle, the 7th
+                            // fraction digit a 6-digit column cannot hold or
+                            // datetime's 1/300 s tick: a statement on the
+                            // column rests on it, whatever it computes
+                            // (DATEDIFF, a copy, a filter). Recorded here,
+                            // at the column, so that no function has to
+                            // remember it.
+                            for rests_on in [
+                                super::table::asm::FRACTIONAL_SECONDS,
+                                super::table::asm::DATETIME_TICK,
+                            ] {
+                                if pair.asms.contains(&rests_on) {
+                                    self.assume(rests_on);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                _ => "these column types are not compared".into(),
+            };
+            let text = |t: &Type| {
+                let name = t.name.to_lowercase();
+                if t.args.is_empty() {
+                    name
+                } else {
+                    format!("{name}({})", t.args.join(", ").to_lowercase())
+                }
+            };
+            reasons.push(format!(
+                "column {table}.{col} is {} in SQL Server and {} in PostgreSQL: {why}",
+                text(t),
+                text(p)
+            ));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// A statement writes `col`: refused for a column the database computes
@@ -1163,6 +1333,7 @@ impl<'a> Canon<'a> {
     /// code writes it only with the period dropped, a state the statement
     /// does not show either, so that is an assumption.
     fn written(&mut self, table: &str, col: &str) -> R<()> {
+        self.touch(table, col);
         let (generated, period) = self
             .schema
             .table(Self::base_table(table))
@@ -1356,7 +1527,28 @@ impl<'a> Canon<'a> {
         }
     }
 
-    /// Whether a value of type `src` is stored in `dst` unchanged.
+    /// The type of the value `v`, where `ty` has no precision because `v` is
+    /// a clock read: SYSDATETIME() is datetime2(7), GETDATE() and T-SQL's
+    /// CURRENT_TIMESTAMP are datetime, and PostgreSQL's clocks have 6
+    /// fraction digits. `ty` as it is for anything else.
+    fn clock_ty(&self, v: &Term, ty: Ty) -> Ty {
+        let kind = v.is("time").then(|| v.kid(0).and_then(Term::atom));
+        let (len, scale) = match (self.d, kind.flatten()) {
+            (Dialect::Tsql, Some("stmt")) => (7, None),
+            (Dialect::Tsql, Some("stmt-datetime")) => (3, Some(300)),
+            (Dialect::Postgres, Some("call" | "txn" | "clock" | MESSAGE_CLOCK)) => (6, None),
+            _ => return ty,
+        };
+        Ty {
+            len: Some(len),
+            scale,
+            ..ty
+        }
+    }
+
+    /// Whether a value of type `src` is stored in `dst` unchanged. A string,
+    /// number or time of unknown length or precision does not fit a bounded
+    /// one (give a clock read its type first, `clock_ty`).
     fn fits(&self, dst: &Ty, src: &Ty) -> bool {
         // An int (up to 32 bits) is inside the money range; a bigint is not.
         if dst.fam == Fam::Money && src.fam == Fam::Int {
@@ -1386,12 +1578,10 @@ impl<'a> Canon<'a> {
             }
             // A double does not fit a single (`conv_rule`).
             Fam::Float => !narrows_float(dst, src),
-            // Fewer fractional digits (or other ticks) round the value. A time
-            // of unknown precision (SYSDATETIME(), now()) is the time source's
-            // question, not this one.
+            // Fewer fractional digits (or other ticks) round the value, so
+            // one of unknown precision may be rounded too.
             Fam::Timestamp | Fam::TimestampTz | Fam::Time => {
-                src.len.is_none()
-                    || (dst.scale == src.scale && dst.len.zip(src.len).is_some_and(|(d, s)| d >= s))
+                dst.scale == src.scale && dst.len.zip(src.len).is_some_and(|(d, s)| d >= s)
             }
             // The engine does not know which type an `Other` is (BINARY(n),
             // IMAGE, MONEY, an alias type, …): the store may pad, cut off,
@@ -1481,8 +1671,16 @@ impl<'a> Canon<'a> {
                 return (v.0, Some(*d));
             }
         }
+        // In a comparison with Db2 for i, storing a time of unknown precision
+        // is left to the time source's question on both sides.
+        let db2 = self.d == Dialect::Db2i || self.other == Some(Dialect::Db2i);
+        let timeless = |s: &Ty| {
+            s.len.is_none()
+                && s.fam == d.fam
+                && matches!(s.fam, Fam::Timestamp | Fam::TimestampTz | Fam::Time)
+        };
         match &v.1 {
-            Some(s) if self.fits(d, s) => v,
+            Some(s) if (db2 && timeless(s)) || self.fits(d, &self.clock_ty(&v.0, *s)) => v,
             None if matches!(v.0.head(), "null") => v,
             _ => self.convert(*d, v, if var { How::Var } else { How::Store }),
         }
@@ -1832,10 +2030,13 @@ impl<'a> Canon<'a> {
             ),
             Expr::Null => (a("null"), None),
             Expr::Star(q) => (
-                n(
-                    "star",
-                    vec![a(q.clone().map(|x| lc(&x)).unwrap_or_default())],
-                ),
+                {
+                    self.touch_star(q.as_deref());
+                    n(
+                        "star",
+                        vec![a(q.clone().map(|x| lc(&x)).unwrap_or_default())],
+                    )
+                },
                 None,
             ),
             Expr::Call(c)
@@ -3275,15 +3476,30 @@ impl<'a> Canon<'a> {
                     }
                 }
                 let (b, bty) = (&args[1].0, args[1].1);
+                // A clock read has a type without precision.
+                let known = bty.map(|y| self.clock_ty(b, y));
+                let getdate = *b == n("time", vec![a("stmt-datetime")]);
+                // datetime2(7) holds every datetime2, datetime and
+                // smalldatetime value, so one of unknown precision too.
+                let widest = |x: Ty| (x.fam, x.len, x.scale) == (Fam::Timestamp, Some(7), None);
                 let fits = matches!(b.head(), "null")
                     || (b.is("str")
                         && b.kid(0).and_then(Term::atom) == Some("")
                         && first_ty.is_some_and(|t| t.is_string()))
-                    || matches!((first_ty, bty), (Some(x), Some(y)) if self.fits(&x, &y));
+                    || matches!((first_ty, known), (Some(x), Some(y))
+                        if self.fits(&x, &y)
+                            || (widest(x) && y.fam == Fam::Timestamp && bty.is_some_and(|t| t.len.is_none())));
+                // Whether it is cut off or rounded is not known: a time whose
+                // precision (or whose first argument's) is unknown, or a
+                // datetime read into a datetime2 of fewer than 7 digits.
+                let unsure = matches!((first_ty, bty, known), (Some(x), Some(y), Some(k))
+                    if x.fam == y.fam
+                        && matches!(y.fam, Fam::Timestamp | Fam::TimestampTz | Fam::Time)
+                        && y.len.is_none()
+                        && (x.len.is_none() || k.len.is_none() || (getdate && x.scale.is_none())));
                 if fits {
                     portable("coalesce", args, first_ty)
-                } else if let (Some(x), Some(y)) = (first_ty, bty) {
-                    let _ = y;
+                } else if let (Some(x), false) = (first_ty.filter(|_| bty.is_some()), unsure) {
                     (
                         n(
                             "isnull-narrow",
@@ -8396,6 +8612,9 @@ pub struct Item {
     pub asm: Vec<Assumption>,
     pub disc: Vec<String>,
     pub err: Option<String>,
+    /// Why the columns it reads or writes do not let it be shown equivalent
+    /// (`Canon::column_pairs`).
+    pub columns: Option<String>,
     /// Tables the statement names: (key, schema as written when it is the
     /// default one: "", "dbo" or "public"; `None` for an explicit schema).
     pub names: Vec<(String, Option<String>)>,
@@ -8416,6 +8635,9 @@ impl Item {
         }
         if self.err.is_none() {
             self.err = other.err;
+        }
+        if self.columns.is_none() {
+            self.columns = other.columns;
         }
         for x in other.names {
             if !self.names.contains(&x) {

@@ -13,11 +13,21 @@ CREATE TABLE orders (order_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, 
   created_at timestamp NOT NULL, shipped_at timestamp);
 ";
 
+/// `DDL` as each side declares it: in T-SQL `timestamp` is rowversion and
+/// `datetime2` keeps 7 digits, so the column PostgreSQL types `timestamp`
+/// is `datetime2(6)` there.
+fn ddl(d: Dialect) -> String {
+    match d {
+        Dialect::Tsql => DDL.replace(" timestamp", " datetime2(6)"),
+        _ => DDL.to_string(),
+    }
+}
+
 fn run(a: &str, da: Dialect, b: &str, db: Dialect, catalog: bool) -> Report {
     let opts = if catalog {
         Options {
-            catalog_a: vec![Artifact::new("catalog.sql", da, DDL)],
-            catalog_b: vec![Artifact::new("catalog.sql", db, DDL)],
+            catalog_a: vec![Artifact::new("catalog.sql", da, ddl(da))],
+            catalog_b: vec![Artifact::new("catalog.sql", db, ddl(db))],
             ..Options::default()
         }
     } else {
