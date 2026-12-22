@@ -2318,8 +2318,16 @@ impl<'x, 'a> Collector<'x, 'a> {
 
     /// Whether a divergence was observed before side B reached its
     /// placeholder, so that the placeholder cannot be its cause: a
-    /// temporary table that both sides read, in different states, at a
-    /// statement B ran first.
+    /// temporary table that both sides read, at a statement B ran first,
+    /// where the state B saw there is one A never sees.
+    ///
+    /// An outcome holds the states its reads saw, not their order. So B must
+    /// have seen one state only for that read over its whole path: where the
+    /// statement runs again after the placeholder (a loop around a caught
+    /// raise) and sees another state, which state was read first is not
+    /// known, and the pair stays capped. A state A sees too (on any of its
+    /// visits) caps it likewise: the difference may then be one of a later
+    /// visit that B did not make, or made only past the placeholder.
     fn seen_before_stop(
         &self,
         (rule, anchor): (&str, &str),
@@ -2337,10 +2345,19 @@ impl<'x, 'a> Collector<'x, 'a> {
             .copied()
             .take_while(|&n| n != stop)
             .collect();
-        ra.symmetric_difference(rb)
+        rb.iter()
             .filter(|(k, _, _)| k == anchor)
-            .any(|(k, t, _)| {
-                ra.iter().any(|(x, y, _)| x == k && y == t)
+            .any(|(k, t, st)| {
+                let states = |r: &Reads| {
+                    r.iter()
+                        .filter(|(x, y, _)| x == k && y == t)
+                        .map(|x| x.2)
+                        .collect::<Vec<_>>()
+                };
+                let a = states(ra);
+                !a.is_empty()
+                    && !a.contains(st)
+                    && states(rb).len() == 1
                     && ob.temp_reads.iter().any(|(n, y, _)| {
                         y == t && before.contains(n) && self.sb.read_key(*n, y).as_ref() == Some(k)
                     })
@@ -4240,6 +4257,68 @@ mod cap_tests {
         c.emit(&Kind::Baseline, div(), &o, &o, true, None, None);
         assert_eq!(c.out.findings.len(), 1);
         assert_eq!(c.out.findings[0].verdict, Verdict::Different);
+    }
+
+    /// Issue #533: B reads a temporary table in A's state before its
+    /// placeholder, catches the raise, and the same read runs again and sees
+    /// another state. The state read before the stop does not show the
+    /// difference, so it does not lift the cap.
+    #[test]
+    fn a_read_before_the_stop_counts_only_with_the_differing_state() {
+        let art = crate::Artifact::new(
+            "a.sql",
+            Dialect::Tsql,
+            "CREATE PROCEDURE p AS\nBEGIN\n  DECLARE @t TABLE (a int);\n  DECLARE @n int;\n  \
+             SELECT @n = COUNT(*) FROM @t;\n  INSERT INTO u (a) VALUES (@n);\nEND",
+        );
+        let (a, b) = (
+            Analyzed::new(&art, Side::A, 3),
+            Analyzed::new(&art, Side::B, 3),
+        );
+        let env = Env::from_flips(&BTreeMap::new());
+        let file_work = FileWork {
+            start: sqldiff_model::work::now().total(),
+            cap: file_work_cap(1, 0),
+            offset: 0,
+        };
+        let (ra, rb) = (
+            routines_of(&a).first().cloned(),
+            routines_of(&b).first().cloned(),
+        );
+        let c = Collector::new(&a, &b, env, ra, rb, Rc::new(Cell::new(0)), file_work);
+        let t = c.sb.cfg.temps.keys().next().expect("a temporary table");
+        let nodes = c.sb.plain_reads(t);
+        let (read, stop) = (nodes[0], nodes[0] + 1000);
+        let key = c.sb.read_key(read, t).expect("a read key");
+        let seen = |states: &[TempState]| -> Reads {
+            states
+                .iter()
+                .map(|&s| (key.clone(), t.clone(), s))
+                .collect()
+        };
+        let before = |a: &[TempState], b: &[TempState], trace: Vec<NodeId>| {
+            let mut o = Outcome::empty();
+            o.trace = super::super::interp::Trace::new(trace);
+            o.temp_reads = b.iter().map(|&s| (read, t.clone(), s)).collect();
+            c.seen_before_stop(
+                ("txn.temp-state", &key),
+                (stop, 1),
+                &o,
+                &seen(a),
+                &seen(b),
+            )
+        };
+        use TempState::{Empty, Rows};
+        // Read once, before the stop, in a state A never sees.
+        assert!(before(&[Rows], &[Empty], vec![read, stop]));
+        // The same state before the stop; another one only after it.
+        assert!(!before(&[Empty], &[Empty, Rows], vec![read, stop, read]));
+        // Two states, so which was read first is not known.
+        assert!(!before(&[Rows], &[Empty, Rows], vec![read, stop, read]));
+        // A sees B's state too, on another visit.
+        assert!(!before(&[Empty, Rows], &[Empty], vec![read, stop]));
+        // Read only after the stop.
+        assert!(!before(&[Rows], &[Empty], vec![stop, read]));
     }
 }
 
