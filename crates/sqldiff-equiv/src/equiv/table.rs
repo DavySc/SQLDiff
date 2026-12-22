@@ -1758,7 +1758,8 @@ pub(super) fn unread_pair(t: &ast::Type, p: &ast::Type) -> bool {
 /// shown values and no others of the column's (probes:
 /// `eval/datetime-tick/`). Another precision on the PostgreSQL side stays a
 /// difference, and so do variables and parameters, which go through
-/// [`types`].
+/// [`types`]. A statement that visibly breaks the assumption is not granted
+/// it (`Canon::column_pairs`).
 pub fn column_types(t: &Ty, p: &Ty) -> TyCmp {
     if matches!((t, p), (Ty::DateTime, Ty::Timestamp(3))) && super::compare::ci_collation() {
         return TyCmp {
