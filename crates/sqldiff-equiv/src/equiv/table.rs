@@ -1593,6 +1593,51 @@ pub mod asm {
     );
 }
 
+/// A catalog's column type as this comparison reads a CREATE TABLE column's:
+/// T-SQL `sysname` is `nvarchar(128)`, and PostgreSQL's serial types are the
+/// integers they declare. `None` for a type it does not compare.
+pub(super) fn catalog_type(ty: &ast::Type, d: Dialect) -> Option<Ty> {
+    let none = ty.args.is_empty();
+    match (d, ty.name.as_str()) {
+        (Dialect::Tsql, "SYSNAME") if none => Some(Ty::Str {
+            fixed: false,
+            national: true,
+            len: Some(128),
+        }),
+        (Dialect::Tsql, _) => tsql_type(ty).ok(),
+        (Dialect::Postgres, "SMALLSERIAL" | "SERIAL2") if none => Some(Ty::Int(16)),
+        (Dialect::Postgres, "SERIAL" | "SERIAL4") if none => Some(Ty::Int(32)),
+        (Dialect::Postgres, "BIGSERIAL" | "SERIAL8") if none => Some(Ty::Int(64)),
+        (Dialect::Postgres, _) => pg_type(ty).ok(),
+        (Dialect::Db2i, _) => None,
+    }
+}
+
+/// Column types the table comparison does not read (no verdict either way),
+/// written as the converter maps them: a statement on such a pair is judged
+/// as before the column types were. They are the large value types (`text`
+/// and `ntext` to `text`, `image` to `bytea`) and one type name on both
+/// sides that it reads on neither (`xml`; an alias type and the domain of
+/// that name, whose base types no catalog here gives).
+pub(super) fn unread_pair(t: &ast::Type, p: &ast::Type) -> bool {
+    let lob = t.args.is_empty()
+        && p.args.is_empty()
+        && matches!(
+            (t.name.as_str(), p.name.as_str()),
+            ("TEXT" | "NTEXT", "TEXT") | ("IMAGE", "BYTEA")
+        );
+    // `[dbo].[Name]`, `"Name"` and `name` are one name.
+    let bare = |n: &str| {
+        let n = n.replace(['[', ']', '"', ' '], "").to_lowercase();
+        let n = n.strip_prefix("dbo.").unwrap_or(&n);
+        n.strip_prefix("public.").unwrap_or(n).to_string()
+    };
+    lob || (bare(&t.name) == bare(&p.name)
+        && t.args == p.args
+        && catalog_type(t, Dialect::Tsql).is_none()
+        && catalog_type(p, Dialect::Postgres).is_none())
+}
+
 /// A T-SQL column of type `t` against a PostgreSQL column of type `p`:
 /// [`types`], and in a conversion check (not in a diff) T-SQL `datetime`
 /// against `timestamp(3)` is equal under `ASM-DATETIME-TICK` (Davy,

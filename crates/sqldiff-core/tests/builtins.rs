@@ -98,6 +98,28 @@ fn check_as(cases: &[(&str, &str, Want)], conversion: bool) {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// For lists with cases over `Dt` (`datetime` against `timestamp(3)`,
+/// ASM-DATETIME-TICK) or `T7` (`datetime2(7)` against `timestamp(6)`,
+/// ASM-FRACTIONAL-SECONDS), one column only in a conversion check. Every case
+/// is checked there, so that a near miss over such a column is refused by its
+/// own guard and not by the column pair. In a plain diff the equal cases over
+/// those two columns are unknown, and all the others are as in the conversion
+/// check.
+fn check_with_conversion(cases: &[(&str, &str, Want)]) {
+    check_as(cases, true);
+    for &(a, b, want) in cases {
+        let over_them = a
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "Dt" || w == "T7");
+        if over_them && matches!(want, Eq(_)) {
+            let r = run(a, b, true);
+            assert_eq!(r.verdict(), Verdict::Unknown, "{a}: {:?}", r.findings);
+        } else {
+            check(&[(a, b, want)]);
+        }
+    }
+}
+
 #[test]
 fn string_functions() {
     check(&[
@@ -147,7 +169,6 @@ fn date_parts() {
     check(&[
         ("YEAR(T)", "EXTRACT(YEAR FROM T)::int", Eq(&[])),
         ("MONTH(Day)", "EXTRACT(MONTH FROM Day)::int", Eq(&[])),
-        ("DAY(Dt)", "EXTRACT(DAY FROM Dt)::int", Eq(&[])),
         ("DATEPART(year, T)", "EXTRACT(YEAR FROM T)::int", Eq(&[])),
         ("DATEPART(hh, T)", "EXTRACT(HOUR FROM T)::int", Eq(&[])),
         (
@@ -200,15 +221,21 @@ fn datediff_of_an_hour_or_less() {
     let mi = |x: &str, y: &str| boundaries("minute", " / 60", x, y);
     let s = |x: &str, y: &str| boundaries("second", "", x, y);
     let ms = |x: &str, y: &str| boundaries("milliseconds", " * 1000", x, y);
-    check(&[
+    check_with_conversion(&[
         ("DATEDIFF(hour, T, T6)", &h("T", "T6"), Eq(&[])),
         ("DATEDIFF(hh, Day, T0)", &h("Day", "T0"), Eq(&[])),
-        ("DATEDIFF(mi, Sd, Day)", &mi("Sd", "Day"), Eq(&[])),
+        ("DATEDIFF(mi, T0, Day)", &mi("T0", "Day"), Eq(&[])),
+        // `Sd` is smalldatetime against timestamp(0), which keeps seconds:
+        // not one column even in a conversion check. The column pair refuses
+        // these three, not DATEDIFF.
+        ("DATEDIFF(mi, Sd, Day)", &mi("Sd", "Day"), NotEq),
         ("DATEDIFF(n, Dt, T)", &mi("Dt", "T"), Eq(&[])),
-        ("DATEDIFF(second, Dt, Sd)", &s("Dt", "Sd"), Eq(&[])),
+        ("DATEDIFF(second, Dt, T0)", &s("Dt", "T0"), Eq(&[])),
+        ("DATEDIFF(second, Dt, Sd)", &s("Dt", "Sd"), NotEq),
         ("DATEDIFF(ss, T7, T)", &s("T7", "T"), Eq(&[])),
         ("DATEDIFF(millisecond, T, T6)", &ms("T", "T6"), Eq(&[])),
-        ("DATEDIFF(ms, Day, Sd)", &ms("Day", "Sd"), Eq(&[])),
+        ("DATEDIFF(ms, Day, T0)", &ms("Day", "T0"), Eq(&[])),
+        ("DATEDIFF(ms, Day, Sd)", &ms("Day", "Sd"), NotEq),
         (
             "DATEDIFF(ms, CAST(Day AS datetime2(3)), T)",
             &ms("CAST(Day AS timestamp(3))", "T"),
@@ -273,6 +300,8 @@ fn datediff_of_an_hour_or_less() {
             NotEq,
         ),
         // A time zone on the PostgreSQL side only (Z is datetime2 in T-SQL).
+        // The catalogs' types of `Z`, and of `Y` below, also differ as
+        // columns, so the column pair refuses these as well.
         ("DATEDIFF(hour, Z, T)", &h("Z", "T"), NotEq),
         ("DATEDIFF(hour, T, Z)", &h("T", "Z"), NotEq),
         // A time zone on the T-SQL side only.
@@ -316,6 +345,11 @@ fn datediff_of_an_hour_or_less() {
             &h("T", "COALESCE(Sd, statement_timestamp()::timestamp)"),
             NotEq,
         ),
+        (
+            "DATEDIFF(hour, T, ISNULL(T0, SYSDATETIME()))",
+            &h("T", "COALESCE(T0, statement_timestamp()::timestamp)"),
+            NotEq,
+        ),
         // GETDATE() is a datetime.
         (
             "DATEDIFF(ms, T, GETDATE())",
@@ -327,6 +361,22 @@ fn datediff_of_an_hour_or_less() {
     ]);
 }
 
+/// `Dt` is `datetime` against `timestamp(3)`: one column only in a
+/// conversion check (ASM-DATETIME-TICK), so a diff does not show its reads
+/// equal.
+#[test]
+fn reads_of_a_datetime_column() {
+    let cases = [
+        ("DAY(Dt)", "EXTRACT(DAY FROM Dt)::int", Eq(&[])),
+        (
+            "CONVERT(nvarchar(max), Dt, 20)",
+            "to_char(Dt, 'YYYY-MM-DD HH24:MI:SS')",
+            Eq(&[]),
+        ),
+    ];
+    check_with_conversion(&cases);
+}
+
 #[test]
 fn convert_styles() {
     let ymdhms = "'YYYY-MM-DD HH24:MI:SS'";
@@ -334,11 +384,6 @@ fn convert_styles() {
         (
             "CONVERT(varchar(19), T, 120)",
             &format!("to_char(T, {ymdhms})"),
-            Eq(&[]),
-        ),
-        (
-            "CONVERT(nvarchar(max), Dt, 20)",
-            &format!("to_char(Dt, {ymdhms})"),
             Eq(&[]),
         ),
         (
@@ -466,7 +511,7 @@ fn convert_styles_of_a_date_or_date_time_need_the_declared_type() {
         .iter()
         .map(|(a, b, w)| (a.as_str(), b.as_str(), *w))
         .collect();
-    check(&cases);
+    check_with_conversion(&cases);
 }
 
 /// Styles 21 and 121 print the type's own fraction digits.
@@ -481,7 +526,9 @@ fn convert_styles_with_a_fraction() {
     for st in [21, 121] {
         cases.extend([
             (conv(st, "Dt"), pg("Dt", ms), Eq(&[])),
-            (conv(st, "Sd"), pg("Sd", ms), Eq(&[])),
+            // smalldatetime against timestamp(0) is not one column, in a
+            // conversion check either: the column pair, not the style.
+            (conv(st, "Sd"), pg("Sd", ms), NotEq),
             (conv(st, "T"), pg("T", &ff(3)), Eq(&[])),
             (conv(st, "T6"), pg("T6", &ff(6)), Eq(&[])),
             (conv(st, "T0"), pg("T0", base), Eq(&[])),
@@ -515,7 +562,8 @@ fn convert_styles_with_a_fraction() {
     }
     cases.extend([
         // A fraction format is not taken of a PostgreSQL date, also where
-        // T-SQL's column is a datetime.
+        // T-SQL's column is a datetime (which the column pair refuses too;
+        // `Day` above pins the format).
         (conv(121, "Mix"), pg("Mix", ms), NotEq),
         (conv(121, "Mix"), pg("Mix", &ff(3)), NotEq),
         // T-SQL types these as the widest operand, datetime2(7) or a
@@ -566,7 +614,7 @@ fn convert_styles_with_a_fraction() {
         .iter()
         .map(|(a, b, w)| (a.as_str(), b.as_str(), *w))
         .collect();
-    check(&cases);
+    check_with_conversion(&cases);
 }
 
 /// A derived table's column has the type of what it selects: declared for a
@@ -574,6 +622,9 @@ fn convert_styles_with_a_fraction() {
 /// source, so neither is proven.
 #[test]
 fn convert_styles_with_a_fraction_of_a_derived_column() {
+    // As a conversion check, where `T7` is one column: the near miss over it
+    // is refused for the derived column, not for the column pair.
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     let view = |inner: &str| {
         diff(
             &Artifact::new(
@@ -633,6 +684,10 @@ fn convert_styles_with_a_fraction_in_an_update() {
         .verdict()
     };
     let equal = |v: Verdict| matches!(v, Verdict::Equal | Verdict::EqualUnderAssumptions);
+    assert!(equal(update("T", ".FF3")));
+    // `Dt` is one column only in a conversion check (ASM-DATETIME-TICK).
+    assert_eq!(update("Dt", ".MS"), Verdict::Unknown);
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     assert!(equal(update("Dt", ".MS")), "{:?}", update("Dt", ".MS"));
     assert!(!equal(update("Dt", ".FF6")));
     assert!(!equal(update("Dt", "")));
@@ -1004,6 +1059,8 @@ fn collate_database_default_compares_as_the_plain_column() {
             ),
             "{other}"
         );
+    }
+}
 
 /// ISNULL converts its replacement to the first argument's type. A clock
 /// read has a type without precision, which is not "fits any precision"
@@ -1033,16 +1090,20 @@ fn isnull_does_not_keep_a_clock_read_in_a_coarser_type() {
         report(&a, &b, Dialect::Tsql, ms, ms)
     };
 
-    // The issue's pair, and the same against PostgreSQL's other clocks.
-    for clock in ["statement_timestamp()::timestamp", "now()::timestamp"] {
-        let r = report(
-            "SELECT ISNULL(Sd, SYSDATETIME()) AS v FROM dbo.M;",
-            &format!("SELECT COALESCE(Sd, {clock}) AS v FROM M;"),
-            Dialect::Postgres,
-            ms,
-            pg,
-        );
-        assert!(!equal(&r), "{clock}: {:?}", r.verdict());
+    // The issue's pair, and the same against PostgreSQL's other clocks. `Sd`
+    // and timestamp(0) are not one column (#528), so `T0`, which is, keeps
+    // the ISNULL rounding the reason for its cases.
+    for col in ["Sd", "T0"] {
+        for clock in ["statement_timestamp()::timestamp", "now()::timestamp"] {
+            let r = report(
+                &format!("SELECT ISNULL({col}, SYSDATETIME()) AS v FROM dbo.M;"),
+                &format!("SELECT COALESCE({col}, {clock}) AS v FROM M;"),
+                Dialect::Postgres,
+                ms,
+                pg,
+            );
+            assert!(!equal(&r), "{col} {clock}: {:?}", r.verdict());
+        }
     }
 
     // COALESCE returns the clock as it is, ISNULL rounds it.

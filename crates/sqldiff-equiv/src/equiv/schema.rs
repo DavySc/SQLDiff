@@ -279,6 +279,10 @@ impl Ty {
 pub struct Column {
     pub name: String,
     pub ty: Ty,
+    /// The type as the catalog writes it, which `ty` keeps only in part
+    /// (`Canon::column_pairs` compares it with the other side's); `None`
+    /// when the catalog does not know it.
+    pub decl: Option<Type>,
     pub not_null: bool,
     pub identity: bool,
     /// Computed by the database (see `catalog::Column::generated`).
@@ -1061,6 +1065,7 @@ impl Schema {
                 .map(|c| Column {
                     name: c.name.to_lowercase(),
                     ty: ty_of(&c.data_type, d),
+                    decl: c.data_type.is_known().then(|| type_of(&c.data_type, d)),
                     not_null: !c.nullable,
                     identity: c.identity,
                     generated: c.generated,
@@ -1115,6 +1120,11 @@ pub(super) fn ty_of(t: &DataType, d: Dialect) -> Ty {
     if !t.is_known() {
         return Ty::of(Fam::Other);
     }
+    Ty::from_type(&type_of(t, d), d, false)
+}
+
+/// A catalog type as the parser writes a type.
+fn type_of(t: &DataType, d: Dialect) -> Type {
     let mut args: Vec<String> = t.args.iter().map(u32::to_string).collect();
     if t.max {
         args.insert(0, "MAX".to_string());
@@ -1125,7 +1135,7 @@ pub(super) fn ty_of(t: &DataType, d: Dialect) -> Ty {
         Some(base) if d == Dialect::Tsql => base.to_string(),
         _ => t.base.clone(),
     };
-    Ty::from_type(&Type { name, args }, d, false)
+    Type { name, args }
 }
 
 #[cfg(test)]
@@ -1207,6 +1217,7 @@ mod tests {
         let col = Column {
             name: "a".into(),
             ty,
+            decl: None,
             not_null: false,
             identity: false,
             generated: false,
@@ -1218,6 +1229,7 @@ mod tests {
         let Column {
             name: _,
             ty: _,
+            decl: _,
             not_null: _,
             identity: _,
             generated: _,
@@ -1230,6 +1242,15 @@ mod tests {
         let muts: Vec<(&str, Box<dyn Fn(&mut Column)>)> = vec![
             ("name", Box::new(|c| c.name = "b".into())),
             ("ty", Box::new(|c| c.ty.len = Some(9))),
+            (
+                "decl",
+                Box::new(|c| {
+                    c.decl = Some(Type {
+                        name: "INT".into(),
+                        args: Vec::new(),
+                    })
+                }),
+            ),
             ("not_null", Box::new(|c| c.not_null = true)),
             ("identity", Box::new(|c| c.identity = true)),
             ("generated", Box::new(|c| c.generated = true)),

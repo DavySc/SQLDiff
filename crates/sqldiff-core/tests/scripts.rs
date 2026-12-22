@@ -37,8 +37,11 @@ fn rules(r: &Report) -> Vec<&str> {
     r.findings.iter().map(|f| f.rule.as_str()).collect()
 }
 
-/// Equal under assumptions, nothing undecided.
+/// Equal under assumptions, nothing undecided, in a conversion check: the
+/// catalogs are a conversion's (`datetime2(7)` against `timestamp`, one
+/// column only there, under ASM-FRACTIONAL-SECONDS).
 fn equal(a: &str, b: &str) -> Report {
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     let r = run(a, b);
     assert_eq!(
         r.verdict(),

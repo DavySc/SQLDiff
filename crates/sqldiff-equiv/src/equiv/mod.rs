@@ -116,13 +116,14 @@ fn side_name(a: &Analyzed) -> String {
 /// dialect `other`. A statement that does not canonicalise is compared as its
 /// tokens (a `raw` term), which it re-tokenises for the purpose
 /// ([`lower::LStmt::toks`]): the unit holds no token lists.
-fn items(unit: &Unit, schema: &Schema, by_name: bool, other: Dialect) -> Vec<Item> {
+fn items(unit: &Unit, schema: &Schema, peer: &Schema, by_name: bool, other: Dialect) -> Vec<Item> {
     #[cfg(test)]
     lower_tests::check_unit(unit);
     let mut c = Canon::new(unit, schema);
     c.by_name = by_name;
     c.fold_quoted = other == Dialect::Tsql;
     c.other = Some(other);
+    c.peer = Some(peer);
     // At most one item per statement and per marker.
     let mut out = Vec::with_capacity(unit.stmts.len() + unit.ctl.len());
     let mut stmts = unit.stmts.iter().enumerate().peekable();
@@ -188,7 +189,9 @@ fn items(unit: &Unit, schema: &Schema, by_name: bool, other: Dialect) -> Vec<Ite
                 Some(e),
             ),
         };
+        let columns = c.column_pairs(&term);
         out.push(Item {
+            columns,
             term,
             nodes,
             asm: std::mem::take(&mut c.asm),
@@ -301,7 +304,9 @@ fn ctl_item(c: &mut Canon, unit: &Unit, m: &lower::Ctl) -> Item {
             Some(e),
         ),
     };
+    let columns = c.column_pairs(&term);
     Item {
+        columns,
         term,
         // The anchor last: `start` places a marker by it.
         nodes: vec![m.node.clone(), m.anchor.clone()],
@@ -845,8 +850,8 @@ fn compare_units_within(
     if ua.txn_control || ub.txn_control {
         out.assume(asm::make(asm::NO_CALLER_TXN));
     }
-    let ia = items(ua, sa, false, ub.dialect);
-    let ib = items(ub, sb, false, ua.dialect);
+    let ia = items(ua, sa, sb, false, ub.dialect);
+    let ib = items(ub, sb, sa, false, ua.dialect);
     sqldiff_model::work::spend(
         sqldiff_model::work::Site::ItemsBuilt,
         (ia.len() + ib.len()) as u64,
@@ -1760,8 +1765,9 @@ fn same_stmt_in(
     let lowered = |toks: &[ast::Tok],
                    u: &Unit,
                    s: &Schema,
+                   peer: &Schema,
                    other: &Unit|
-     -> Result<(Term, Vec<Assumption>), String> {
+     -> Result<(Term, Vec<Assumption>, Option<String>), String> {
         let (st, out) = ast::parse_stmt_output(toks, u.dialect)?;
         let mut c = Canon::new(u, s);
         if script {
@@ -1770,17 +1776,19 @@ fn same_stmt_in(
         c.fold_quoted = other.dialect == Dialect::Tsql;
         c.stored_values = stored;
         c.other = Some(other.dialect);
+        c.peer = Some(peer);
         let t = match &out {
             Some(o) => c.output_stmt(&st, o)?,
             None => c.stmt(&st)?,
         };
-        Ok((t, std::mem::take(&mut c.asm)))
+        let columns = c.column_pairs(&t);
+        Ok((t, std::mem::take(&mut c.asm), columns))
     };
-    let (tx, mut asms) = match lowered(x, ua, sa, ub) {
+    let (tx, mut asms, cx) = match lowered(x, ua, sa, sb, ub) {
         Ok(v) => v,
         Err(e) => return Same::Unknown(format!("{na}: {e}")),
     };
-    let (ty, by) = match lowered(y, ub, sb, ua) {
+    let (ty, by, cy) = match lowered(y, ub, sb, sa, ua) {
         Ok(v) => v,
         Err(e) => return Same::Unknown(format!("{nb}: {e}")),
     };
@@ -1791,7 +1799,10 @@ fn same_stmt_in(
         }
     }
     if c.mismatches.is_empty() {
-        return Same::Yes(asms);
+        return match cx.or(cy) {
+            Some(why) => Same::Unknown(why),
+            None => Same::Yes(asms),
+        };
     }
     for m in &c.mismatches {
         if let Some((class, rule, witness)) = compare::explain(m, na, nb) {
@@ -5885,6 +5896,24 @@ fn compare_pair(
         }
     }
     let c = compare::compare_across(&x.term, &y.term, a.artifact.dialect, b.artifact.dialect);
+    // Equal terms say nothing about columns the catalogs type differently
+    // (`Canon::column_pairs`). A difference the terms show stays one.
+    if c.mismatches.is_empty() {
+        if let Some(why) = x.columns.as_ref().or(y.columns.as_ref()) {
+            push(
+                out,
+                "equiv.unproven",
+                ChangeClass::Semantic,
+                Verdict::Unknown,
+                format!(
+                    "Statements (A line {}, B line {}) could not be shown equivalent: {why}.",
+                    la.start_line, lb.start_line
+                ),
+                Vec::new(),
+            );
+            return;
+        }
+    }
     let mut asms: Vec<Assumption> = x.asm.clone();
     for s in name_assumptions(a, b, x, y) {
         if !asms.iter().any(|z| z.id == s.id) {
@@ -6029,8 +6058,8 @@ pub fn refine_modified(
     }
     let ua = lower::lower_against(a, b.dialect());
     let ub = lower::lower_against(b, a.dialect());
-    let ia = items(&ua, sa, true, ub.dialect);
-    let ib = items(&ub, sb, true, ua.dialect);
+    let ia = items(&ua, sa, sb, true, ub.dialect);
+    let ib = items(&ub, sb, sa, true, ua.dialect);
     sqldiff_model::work::spend(
         sqldiff_model::work::Site::ItemsBuilt,
         (ia.len() + ib.len()) as u64,

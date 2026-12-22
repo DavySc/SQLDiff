@@ -8,7 +8,7 @@ CREATE TABLE dbo.customer (
     first_name  varchar(50)  NULL,
     last_name   varchar(50)  NOT NULL,
     status      char(1)      NOT NULL DEFAULT 'A',
-    created_at  datetime2    NOT NULL
+    created_at  datetime2(6) NOT NULL
 );
 CREATE UNIQUE INDEX customer_email_uq ON dbo.customer (email);
 
@@ -28,7 +28,7 @@ CREATE TABLE dbo.stock_log (
     item_id   int         NOT NULL,
     delta     int         NOT NULL,
     reason    varchar(40) NULL,
-    logged_at datetime2   NOT NULL DEFAULT SYSDATETIME()
+    logged_at datetime2(6) NOT NULL DEFAULT SYSDATETIME()
 );
 
 CREATE TABLE dbo.item_price (
@@ -48,8 +48,8 @@ CREATE TABLE dbo.orders (
     customer_id int           NOT NULL REFERENCES dbo.customer (customer_id),
     status      char(1)       NOT NULL,
     total       decimal(12,2) NULL,
-    created_at  datetime2     NOT NULL,
-    shipped_at  datetime2     NULL
+    created_at  datetime2(6)  NOT NULL,
+    shipped_at  datetime2(6)  NULL
 );
 
 CREATE TABLE dbo.order_line (
@@ -71,7 +71,7 @@ CREATE TABLE dbo.audit_event (
     table_name varchar(64) NOT NULL,
     key_value  varchar(64) NOT NULL,
     action     char(1)     NOT NULL,
-    event_at   datetime2   NOT NULL
+    event_at   datetime2(6) NOT NULL
 );
 GO
 

@@ -92,6 +92,9 @@ fn datetime2_period_end_is_not_a_string_comparison() {
 
 #[test]
 fn date_and_time_literals_compare_as_values() {
+    // The columns are a conversion's: `datetime2` against `timestamp` is one
+    // column only in a conversion check (ASM-FRACTIONAL-SECONDS).
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     for (a, b) in [
         ("e = '2020-01-01 10:00:00'", "e = '2020-01-01 10:00:00'"),
         ("e = '20200101 10:00'", "e = '2020-01-01T10:00:00.000'"),
@@ -166,6 +169,9 @@ fn decimal_literals_round_to_the_column_scale_on_sql_server_only() {
 
 #[test]
 fn datetime_dash_literals_depend_on_dateformat() {
+    // `datetime` against `timestamp(3)` is one column only in a conversion
+    // check (ASM-DATETIME-TICK).
+    let _ci = sqldiff_core::equiv::compare::ci_collation_scope(true);
     let r = run("dt = '2020-01-02'", T, "dt = '2020-01-02'", P);
     assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
     assert!(

@@ -147,6 +147,19 @@ chapter 8 (data types), `CREATE TABLE` (identity columns, `NULLS NOT
 DISTINCT`, referential actions, `MATCH SIMPLE`) and appendix K (limits:
 1 GB per field).
 
+**Columns in statements.** Where both catalogs type a column a statement
+reads or writes, the pair is judged as the table comparison judges it: a
+`datetime` column against a `date` one reads alike but holds other values,
+so a statement that touches it is not shown equivalent, and the reason names
+the column and both types. In a diff this includes the pairs a conversion
+check accepts under an assumption (`datetime` against `timestamp(3)`,
+`datetime2(7)` against `timestamp(6)`). Pairs the table
+comparison does not read, as the converter writes them, are passed (`text`
+and `ntext` to `text`, `image` to `bytea`, and one type name on both sides
+it reads on neither: `xml`, or an alias type and its domain). Not covered:
+those base types, a column of a view in the catalog, which has no type
+there, and a column only one catalog types.
+
 ## Calls and comments
 
 T-SQL `EXEC` against PostgreSQL `CALL`, and T-SQL `sp_addextendedproperty`
