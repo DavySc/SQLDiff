@@ -220,6 +220,47 @@ pub(crate) struct Binder<'a> {
     /// routine body is resolved when the body runs, possibly after a routine
     /// defined further down was created.
     later: LocalView,
+    /// Upper-case names (last part) of the types the artifact creates:
+    /// T-SQL `CREATE TYPE n FROM | AS`, PostgreSQL and Db2 for i `CREATE
+    /// TYPE | DOMAIN n`. A declared type of such a name is the artifact's
+    /// own, even when another dialect has a built-in of that name (T-SQL
+    /// `CREATE TYPE [Name] FROM nvarchar(50)` beside PostgreSQL's `name`).
+    created_types: Vec<String>,
+}
+
+/// The upper-case names of the types `root` creates (see
+/// `Binder::created_types`).
+fn created_types(root: &SyntaxNode, d: Dialect) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::STATEMENT)
+    {
+        let t = tokens::of_node(&n);
+        if !(t.first().is_some_and(|x| x.is_kw("CREATE"))
+            && t.get(1)
+                .is_some_and(|x| x.is_kw("TYPE") || (d != Dialect::Tsql && x.is_kw("DOMAIN"))))
+        {
+            continue;
+        }
+        // `name` or `schema.name`: the last part names the type.
+        let mut k = 2;
+        let mut last = None;
+        while let Some(x) = t.get(k).filter(|x| x.is_name()) {
+            last = Some(x.ident().stored(d).to_uppercase());
+            if t.get(k + 1).is_some_and(|y| y.text == ".") {
+                k += 2;
+            } else {
+                break;
+            }
+        }
+        if let Some(name) = last {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `text` holds a `#variable_conflict use_column` directive.
@@ -276,6 +317,7 @@ pub fn bind(a: &Analyzed, input: &BindInput) -> Bound {
                 .any(|n| n.kind() == SyntaxKind::ROUTINE),
         goto_labels: Vec::new(),
         later: LocalView::new(a.dialect()),
+        created_types: created_types(&a.root, a.dialect()),
     };
     for r in a
         .root
@@ -1959,7 +2001,18 @@ impl<'a> Binder<'a> {
                 );
             }
             builtins::Availability::Unknown => {
-                let elsewhere = builtins::type_elsewhere(&base, self.d);
+                // A type the artifact creates itself is no residue of
+                // another dialect, whatever built-ins share its name.
+                let own = base.rsplit('.').next().is_some_and(|n| {
+                    self.created_types
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(n.trim_end_matches("[]")))
+                });
+                let elsewhere = if own {
+                    Vec::new()
+                } else {
+                    builtins::type_elsewhere(&base, self.d)
+                };
                 if !elsewhere.is_empty() {
                     let names: Vec<&str> = elsewhere.iter().map(|d| d.display_name()).collect();
                     let msg = format!(

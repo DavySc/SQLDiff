@@ -12,9 +12,9 @@ An id `ASM-NAME:qualifier` is an instance of `ASM-NAME` (binding assumptions nam
 |---|---|---|
 | `catalog` | A fact a catalog snapshot holds: keys, types, collation, triggers, routines | 57 |
 | `generated` | Code the converter or the generator writes: a constraint, a cast, the converted callee, the woven instances | 21 |
-| `deployment` | A declaration about the deployment no artifact shows: callers, sessions, data | 114 |
+| `deployment` | A declaration about the deployment no artifact shows: callers, sessions, data | 115 |
 | `nothing` | None of these: a vendor fact still to verify, an engine limit, or a per-routine review. A deployment profile cannot accept it | 30 |
-| | Total | 222 |
+| | Total | 223 |
 
 A deployment profile (`[deployment] accept`, docs/packs-and-config.md) may accept any id whose discharge is not `nothing`. Accepting does not change a verdict: the unit stays "equal under assumptions" and the report names the profile that accepted each assumption.
 
@@ -90,6 +90,7 @@ Keys of `[deployment.facts]`. A fact asserted there is reported as the user's ow
 | `ASM-DATEADD-TIME-WRAP` | T-SQL DATEADD on a time wraps around midnight (not documented, not checked). | `nothing` | A check of the behaviour on SQL Server. | `sqldiff-draft/src/tsql.rs` |
 | `ASM-DATEADD-YEAR-END` | T-SQL DATEADD clamps years and quarters to the month end as it does months (Microsoft's page states it for months only; probed for years on SQL Server 2022, eval/values V6). | `nothing` | Microsoft's page stating the rule for years and quarters. | `sqldiff-draft/src/tsql.rs`<br>`sqldiff-equiv/src/equiv/canon.rs`<br>`sqldiff-convert/src/cert.rs` |
 | `ASM-DATETIME-PRECISION` | Values in a converted DATETIME are already at T-SQL's 1/300 s precision (T-SQL rounds, the target keeps milliseconds). | `deployment` | Callers write DATETIME values that need no rounding. | `sqldiff-draft/src/tsql.rs` |
+| `ASM-DATETIME-TICK` | No value depends on T-SQL datetime's 1/300 s tick: a datetime column converted to timestamp(3) holds whole milliseconds as T-SQL shows them (ending in 0, 3 or 7), and nothing reads the third of a millisecond between a tick and what T-SQL shows for it (T-SQL keeps .003 as 3 1/3 ms: DATEDIFF and DATEPART in milliseconds or finer and a comparison with a datetime2 value see it). A value with other milliseconds is rounded to a tick by T-SQL and kept by PostgreSQL. Columns in a conversion check only; variables, parameters and other precisions than timestamp(3) are not covered. Probed on SQL Server 2022 and PostgreSQL 18 (eval/datetime-tick). | `deployment` | Writers store datetime values that are already on a tick as shown (milliseconds ending in 0, 3 or 7), and no code computes with milliseconds or finer on them. | `sqldiff-equiv/src/equiv/table.rs` |
 | `ASM-DATETIMEOFFSET` | Nobody reads the original offset of a DATETIMEOFFSET value (timestamptz keeps the instant only). | `deployment` | Callers do not read the stored offset. | `sqldiff-draft/src/tsql.rs` |
 | `ASM-DB2-COMMIT-CS` | The converted procedure's work, compiled with COMMIT *CS, is committed by the caller's unit of work. | `deployment` | Callers run under commitment control and commit. (fact key `db2i_commit_level`) | `sqldiff-draft/src/tsql.rs` |
 | `ASM-DB2-COMMIT-LEVEL` | The Db2 for i routine runs at the commit level it was created with. | `catalog` | The routine's commit level as created (also declared with `[assumptions] ASM-DB2-COMMIT-LEVEL`, which the analysis reads). (fact key `db2i_commit_level`) | `sqldiff-core/src/ir/behaviour.rs`<br>`sqldiff-core/src/ir/interp.rs`<br>`sqldiff-core/src/ledger.rs` |

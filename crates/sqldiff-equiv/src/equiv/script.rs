@@ -705,7 +705,9 @@ fn may_write(ts: &[Tok], d: Dialect, name: &str) -> bool {
     false
 }
 
-/// Whether a T-SQL statement is an assignment of a literal that cannot fail:
+/// Whether a T-SQL statement cannot fail: a `PRINT` of a string constant, an
+/// informational message of variables and constants, or an assignment of a
+/// literal that cannot fail:
 /// NULL, a string into a string variable or a binary constant into a binary
 /// one (a longer value is cut off, no error), or a literal whose conversion to the variable's type is modelled
 /// and succeeds. An overflowing literal fails and the batch goes on
@@ -728,6 +730,12 @@ pub(super) fn cannot_fail(u: &Unit, node: &SyntaxNode) -> bool {
                     )
                 }
             });
+    }
+    // T-SQL `PRINT 'text'`: a string constant needs no conversion, so the
+    // statement raises nothing (any other operand may: `PRINT 'a' + 1`
+    // fails with Msg 245, SQL Server 2022).
+    if let (Dialect::Tsql, Ok(Stmt::Message(Expr::Str(_)))) = (u.dialect, &s.ast) {
+        return true;
     }
     let Some((target, v)) = s.ast.as_ref().ok().and_then(Stmt::assignment) else {
         return false;
