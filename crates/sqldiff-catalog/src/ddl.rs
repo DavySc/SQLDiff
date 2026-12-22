@@ -381,7 +381,11 @@ pub fn column_defs(tb: &mut Table, inner: &[Tok], dialect: Dialect) {
                 "DEFAULT" => col.has_default = true,
                 "COLLATE" => {
                     let (name, used) = collation_name(&opts[k + 1..], dialect);
-                    col.collation = name;
+                    // T-SQL DATABASE_DEFAULT names no collation of its own:
+                    // the column is recorded as one without the clause.
+                    let default = dialect == Dialect::Tsql
+                        && opts.get(k + 1).is_some_and(|x| x.is_kw("DATABASE_DEFAULT"));
+                    col.collation = name.filter(|_| !default);
                     k += used;
                 }
                 "AS" if k == 0 => {
@@ -1735,6 +1739,25 @@ mod tests {
             assert_ne!(before, after, "{d:?} {alter}");
             assert_eq!(after.base.to_uppercase(), "CHAR", "{d:?} {alter}");
         }
+        // T-SQL DATABASE_DEFAULT is the database's default collation: recorded
+        // as no clause. Only that name, and only in T-SQL.
+        let t = |name: &str| {
+            let sql = format!("CREATE TABLE t (id int, s varchar(10) COLLATE {name} NOT NULL);");
+            load(&sql, Dialect::Tsql, "t").tables[0].columns[1].clone()
+        };
+        assert_eq!(t("DATABASE_DEFAULT").collation, None);
+        assert_eq!(t("database_default").collation, None);
+        assert!(!t("DATABASE_DEFAULT").nullable);
+        assert!(t("Latin1_General_CI_AS").collation.is_some());
+        assert!(load(
+            "CREATE TABLE t (id int, s text COLLATE database_default);",
+            Dialect::Postgres,
+            "t"
+        )
+        .tables[0]
+            .columns[1]
+            .collation
+            .is_some());
         // The new column takes the COLLATE clause of the ALTER, and the default
         // collation when it has none (PostgreSQL, T-SQL). USING is not part of
         // the column.

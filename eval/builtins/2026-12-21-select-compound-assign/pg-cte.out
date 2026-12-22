@@ -1,0 +1,9 @@
+CREATE TABLE
+CREATE TABLE
+CREATE PROCEDURE
+NOTICE:  no rows -1
+NOTICE:  count of no rows 0
+NOTICE:  rows, last wins 3
+NOTICE:  += count, cte twice 103
+CALL
+NOTICE:  recursive rows 4

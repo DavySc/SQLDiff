@@ -1626,3 +1626,143 @@ fn statement_clock_column_default_is_not_proven() {
         assert_eq!(r.verdict(), Verdict::Different, "{d}: {:?}", r.findings);
     }
 }
+
+/// [`select_assign`] for a varchar variable that starts as 'A'.
+fn select_assign_text(ts_query: &str, pg_query: &str) -> Report {
+    let ts = format!(
+        "CREATE FUNCTION dbo.f () RETURNS varchar(200) AS
+         BEGIN
+           DECLARE @r varchar(200) = 'A';
+           {ts_query};
+           RETURN @r;
+         END"
+    );
+    let pg = format!(
+        "CREATE FUNCTION f() RETURNS varchar(200) LANGUAGE plpgsql AS $$
+         DECLARE r varchar(200) := 'A';
+         BEGIN
+           {pg_query};
+           RETURN r;
+         END; $$;"
+    );
+    run(&ts, T, &pg, P, true)
+}
+
+fn equal(r: &Report) -> bool {
+    matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions)
+}
+
+/// `SELECT @v op= agg` is `SELECT @v = @v op (agg)`
+/// (eval/builtins/2026-12-21-select-compound-assign/).
+#[test]
+fn a_compound_select_assign_keeps_the_old_value() {
+    for (ts, same, others) in [
+        (
+            "SELECT @r += COUNT(*) FROM dbo.customer",
+            "SELECT r + count(*) INTO r FROM customer",
+            &["SELECT count(*) INTO r FROM customer"][..],
+        ),
+        (
+            "SELECT @r -= COUNT(*) FROM dbo.customer",
+            "SELECT r - count(*) INTO r FROM customer",
+            &[
+                "SELECT count(*) - r INTO r FROM customer",
+                "SELECT count(*) INTO r FROM customer",
+            ][..],
+        ),
+        (
+            "SELECT @r *= COUNT(*) + 2 FROM dbo.customer",
+            "SELECT r * (count(*) + 2) INTO r FROM customer",
+            &["SELECT r * count(*) + 2 INTO r FROM customer"][..],
+        ),
+    ] {
+        let r = select_assign(ts, same);
+        assert!(equal(&r), "{ts}: {:?} {:?}", r.verdict(), r.findings);
+        for pg in others {
+            let r = select_assign(ts, pg);
+            assert!(not_equal(&r), "{ts} / {pg}: {:?}", r.verdict());
+        }
+    }
+}
+
+#[test]
+fn a_compound_select_assign_concatenates_after_the_old_text() {
+    for (ts, same, others) in [
+        (
+            "SELECT @r += 'b'",
+            "r := r || 'b'",
+            ["r := 'b' || r", "r := 'b'"],
+        ),
+        (
+            "SELECT @r += ' WITH ' + STRING_AGG(last_name, ', ') WITHIN GROUP (ORDER BY customer_id) FROM dbo.customer",
+            "SELECT r || (' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id)) INTO r FROM customer",
+            [
+                "SELECT (' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id)) || r INTO r FROM customer",
+                "SELECT ' WITH ' || string_agg(last_name, ', ' ORDER BY customer_id) INTO r FROM customer",
+            ],
+        ),
+    ] {
+        let r = select_assign_text(ts, same);
+        assert!(equal(&r), "{ts}: {:?} {:?}", r.verdict(), r.findings);
+        for pg in others {
+            let r = select_assign_text(ts, pg);
+            assert!(not_equal(&r), "{ts} / {pg}: {:?}", r.verdict());
+        }
+    }
+}
+
+/// `WITH … SELECT @r = …` against PostgreSQL's `WITH … SELECT … INTO r` and
+/// the loop the conversion writes.
+#[test]
+fn a_cte_in_front_of_an_assigning_select_is_compared() {
+    let ts = "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = COUNT(*) FROM c";
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer) SELECT count(*) INTO r FROM c",
+    );
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer WHERE customer_id > 0) SELECT count(*) INTO r FROM c",
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+
+    let ts = "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = customer_id FROM c";
+    let loop_of = |q: &str| {
+        format!(
+            "DECLARE sqldiff_r record; BEGIN FOR sqldiff_r IN {q} LOOP r := sqldiff_r.sqldiff_c1; END LOOP; END"
+        )
+    };
+    let r = select_assign(
+        ts,
+        &loop_of(
+            "WITH c AS (SELECT customer_id FROM customer) SELECT customer_id AS sqldiff_c1 FROM c",
+        ),
+    );
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    let r = select_assign(
+        ts,
+        &loop_of("WITH c AS (SELECT customer_id FROM customer WHERE customer_id > 0) SELECT customer_id AS sqldiff_c1 FROM c"),
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+    let r = select_assign(
+        ts,
+        "WITH c AS (SELECT customer_id FROM customer) SELECT customer_id INTO r FROM c",
+    );
+    assert!(rules(&r).contains(&"equiv.no-rows"), "{:?}", r.findings);
+
+    let ts = "WITH c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT @r = MAX(n) FROM c";
+    let rec = |stop: u32| {
+        format!("WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < {stop}) SELECT max(n) INTO r FROM c")
+    };
+    let r = select_assign(ts, &rec(5));
+    assert!(equal(&r), "{:?} {:?}", r.verdict(), r.findings);
+    assert!(not_equal(&select_assign(ts, &rec(6))));
+
+    // Read twice: T-SQL computes the CTE for each read, so not proven.
+    let r = select_assign(
+        "WITH c AS (SELECT customer_id FROM dbo.customer) SELECT @r = COUNT(*) FROM c a JOIN c b ON a.customer_id = b.customer_id",
+        "WITH c AS (SELECT customer_id FROM customer) SELECT count(*) INTO r FROM c a JOIN c b ON a.customer_id = b.customer_id",
+    );
+    assert!(not_equal(&r), "{:?}", r.verdict());
+}

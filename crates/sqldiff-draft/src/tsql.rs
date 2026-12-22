@@ -2115,8 +2115,9 @@ impl<'a> Cx<'a> {
                 && builds(&ts[w[0]].s[1..].to_ascii_lowercase())
                 && ts[w[1]].k == OP
                 && matches!(ts[w[1]].s.as_str(), "=" | "+=")
-                && s.first()
-                    .is_some_and(|&f| ts[f].is("SET") || ts[f].is("SELECT") || ts[f].is("DECLARE"))
+                && s.first().is_some_and(|&f| {
+                    ts[f].is("SET") || ts[f].is("SELECT") || ts[f].is("DECLARE") || ts[f].is("WITH")
+                })
         }) || s.first().is_some_and(|&f| ts[f].is("DECLARE"))
             && s.windows(2).any(|w| {
                 ts[w[0]].k == VARIABLE
@@ -2299,9 +2300,12 @@ impl<'a> Cx<'a> {
                 .iter()
                 .position(|&i| pts[i].is("FROM"))
                 .is_some_and(|f| {
-                    top[..f]
-                        .windows(2)
-                        .any(|w| pts[w[0]].k == VARIABLE && pts[w[1]].k == OP && pts[w[1]].s == "=")
+                    top[..f].windows(2).any(|w| {
+                        pts[w[0]].k == VARIABLE
+                            && pts[w[1]].k == OP
+                            && (pts[w[1]].s == "="
+                                || !self.db2() && compound_assign_op(&pts[w[1]].s).is_some())
+                    })
                 }),
             _ => false,
         };
@@ -2813,9 +2817,43 @@ impl<'a> Cx<'a> {
         v
     }
 
+    /// The operator token of a select-list item that assigns a variable:
+    /// `@v = e`, or for PostgreSQL `@v op= e` ([`compound_assign_op`]). The
+    /// index is into `item`. Db2 for i output reads only `=` as before.
+    fn assign_item(&self, item: &[T]) -> Option<usize> {
+        let s = sig(item);
+        let (&v, &op) = (s.first()?, s.get(1)?);
+        (item[v].k == VARIABLE
+            && item[op].k == OP
+            && (item[op].s == "=" || !self.db2() && compound_assign_op(&item[op].s).is_some()))
+        .then_some(op)
+    }
+
     /// A query, and whether it assigns variables (`SELECT @a = …`).
+    ///
+    /// For PostgreSQL an item `@v op= e` (`+= -= *= /= %= &= |= ^=`) is
+    /// converted as `@v = @v op (e)`, which it is by definition
+    /// (eval/builtins/2026-12-21-select-compound-assign/); `^=` is refused,
+    /// as PostgreSQL's `^` is a power. T-SQL assigns the items
+    /// of one row from left to right, so a query whose later item reads an
+    /// earlier item's variable is refused for PostgreSQL wherever it would
+    /// become `SELECT … INTO` (same directory).
+    ///
+    /// After a WITH list (PostgreSQL) the same rules apply to the final
+    /// SELECT, with the list in front of the loop's query or of `SELECT …
+    /// INTO`; a CTE's use of an assigned variable counts. Refused: no FROM,
+    /// and every query that would need ASM-SELECT-ASSIGN-CARDINALITY.
     fn select(&mut self, ts: &[T]) -> R<(String, bool)> {
         let ts = Self::body_toks(ts);
+        // `WITH … SELECT @a = …` (PostgreSQL): the final SELECT goes through
+        // the assignment rules below, and `whole` keeps the statement.
+        let whole = (!self.db2() && with_assign(&ts).is_some()).then(|| ts.clone());
+        let ts = match &whole {
+            Some(w) => w[with_assign(w).unwrap_or(0)..].to_vec(),
+            None => ts,
+        };
+        // The tokens of the CTE list in front of it.
+        let ctes = whole.as_ref().map(|w| &w[..w.len() - ts.len()]);
         let ds = crate::tok::depths(&ts);
         let s = sig(&ts);
         if ts[s[0]].is("WITH") {
@@ -2899,10 +2937,7 @@ impl<'a> Cx<'a> {
         let items = split_commas(&ts[list_start..list_end]);
         let assigns: Vec<bool> = items
             .iter()
-            .map(|it| {
-                let t: Vec<&T> = it.iter().filter(|t| t.sig()).collect();
-                t.len() > 1 && t[0].k == VARIABLE && t[1].k == OP && t[1].s == "="
-            })
+            .map(|it| self.assign_item(it).is_some())
             .collect();
         if assigns.iter().any(|&a| a) {
             if !assigns.iter().all(|&a| a) {
@@ -2910,9 +2945,28 @@ impl<'a> Cx<'a> {
             }
             let mut targets = Vec::new();
             let mut exprs = Vec::new();
+            // The rule of the statement, which made-up tokens are traced to.
+            let rule = if from.is_none() && limit.is_none() {
+                "tsql.select.assign"
+            } else {
+                "tsql.select.assign-into"
+            };
+            let mut values = Vec::new();
+            let mut compound = false;
             for it in &items {
                 let t = trimmed(it);
-                let eq = t.iter().position(|x| x.k == OP && x.s == "=").unwrap();
+                let Some(eq) = self.assign_item(t) else {
+                    return no("SELECT mixes variable assignment and result columns");
+                };
+                if t[eq].s == "=" {
+                    values.push(t[eq + 1..].to_vec());
+                } else {
+                    compound = true;
+                    values.push(self.compound_value(t, eq, rule)?);
+                }
+            }
+            for (it, value) in items.iter().zip(&values) {
+                let t = trimmed(it);
                 targets.push(self.var_ref(&t[0]));
                 let bit = self
                     .vars
@@ -2923,11 +2977,11 @@ impl<'a> Cx<'a> {
                     .get(&t[0].s.trim_start_matches('@').to_ascii_lowercase())
                     .map_or(Dt::Other, |v| v.dt);
                 let e = if bit {
-                    self.bit_store_text(&t[eq + 1..])
+                    self.bit_store_text(value)
                 } else {
-                    self.expr(&t[eq + 1..]).trim().to_string()
+                    self.expr(value).trim().to_string()
                 };
-                exprs.push(self.store_int(tdt, &t[eq + 1..], e));
+                exprs.push(self.store_int(tdt, value, e));
             }
             // Without FROM the list runs to the end of the statement, so a
             // clause there would end up inside the last expression.
@@ -2948,6 +3002,11 @@ impl<'a> Cx<'a> {
             {
                 return no(
                     "SELECT @v = … with WHERE (or another clause) and no FROM: a false condition keeps the variables in T-SQL; rewrite as IF … SET",
+                );
+            }
+            if from.is_none() && ctes.is_some() {
+                return no(
+                    "WITH before a SELECT that assigns variables without FROM: not converted",
                 );
             }
             if from.is_none() && limit.is_none() {
@@ -2979,15 +3038,30 @@ impl<'a> Cx<'a> {
             // Each item names its target once; any other use of an assigned
             // variable (in an expression, WHERE, ORDER BY, TOP, ...) may see the
             // values of earlier rows in T-SQL, while the loop's query reads it once.
-            let accumulates = ts
-                .iter()
-                .filter(|x| x.k == VARIABLE && assigned.contains(&x.s.to_ascii_lowercase()))
-                .count()
-                > items.len();
+            // `@v op= e` is such a use.
+            // A CTE is read as part of the query, so its uses count too.
+            let stmt = whole.as_deref().unwrap_or(&ts);
+            let accumulates = compound
+                || stmt
+                    .iter()
+                    .filter(|x| x.k == VARIABLE && assigned.contains(&x.s.to_ascii_lowercase()))
+                    .count()
+                    > items.len();
+            // T-SQL assigns the items of a row from left to right, so a later
+            // item reads an earlier one's new value; `SELECT … INTO` computes
+            // every expression first.
+            let reads_earlier = values.iter().enumerate().any(|(k, value)| {
+                value
+                    .iter()
+                    .any(|x| x.k == VARIABLE && assigned[..k].contains(&x.s.to_ascii_lowercase()))
+            });
+            if reads_earlier && !self.db2() {
+                return no("SELECT reads a variable an earlier item of the list assigns: T-SQL assigns from left to right and reads the new value, SELECT … INTO reads the old one; assign them in separate statements");
+            }
             // The loop's own names must not meet a name of the statement: a
             // column `sqldiff_r` would be ambiguous with the record, and a column
             // `sqldiff_c1` in ORDER BY would read the loop's alias.
-            let captured = ts.iter().any(|x| {
+            let captured = stmt.iter().any(|x| {
                 x.s.trim_start_matches(['@', '[', '"'])
                     .to_ascii_lowercase()
                     .starts_with("sqldiff_")
@@ -3015,14 +3089,15 @@ impl<'a> Cx<'a> {
                 // the target of a loop over rows to NULL when the query returns no
                 // row. The loop needs a declared record, so the statement is a block
                 // of its own: the declaration stays inside it and nothing is hoisted.
-                self.step_ts("tsql.select.assign-loop", &ts);
+                let prefix = self.cte_prefix(whole.as_deref(), ctes)?;
+                self.step_ts("tsql.select.assign-loop", stmt);
                 let cols: Vec<String> = exprs
                     .iter()
                     .enumerate()
                     .map(|(k, e)| format!("{e} AS sqldiff_c{}", k + 1))
                     .collect();
                 let mut q = format!(
-                    "DECLARE\n  sqldiff_r record;\nBEGIN\n  FOR sqldiff_r IN SELECT {} {}",
+                    "DECLARE\n  sqldiff_r record;\nBEGIN\n  FOR sqldiff_r IN {prefix}SELECT {} {}",
                     cols.join(", "),
                     self.expr(&rest).trim()
                 );
@@ -3036,6 +3111,9 @@ impl<'a> Cx<'a> {
                 q.push_str("\n  END LOOP;\nEND;");
                 return Ok((q, true));
             }
+            if !one_row && ctes.is_some() {
+                return no("WITH before a SELECT that assigns variables, reads one of them (or uses a name starting with sqldiff_) and can return no row or several: not converted");
+            }
             if !one_row {
                 let text = self.pick(
                     "The query returns at most one row. With several rows T-SQL keeps the last row's values and PostgreSQL the first; with none T-SQL keeps the old values and PostgreSQL sets NULL. A statement that reads a variable it assigns (in an expression, WHERE, ORDER BY or TOP) accumulates or filters row by row in T-SQL; here it is read once.",
@@ -3043,9 +3121,10 @@ impl<'a> Cx<'a> {
                 ).to_string();
                 self.note(Status::Assumptions, "ASM-SELECT-ASSIGN-CARDINALITY", &text);
             }
-            self.step_ts("tsql.select.assign-into", &ts);
+            let prefix = self.cte_prefix(whole.as_deref(), ctes)?;
+            self.step_ts("tsql.select.assign-into", stmt);
             let mut q = format!(
-                "SELECT {} INTO {} {}",
+                "{prefix}SELECT {} INTO {} {}",
                 exprs.join(", "),
                 targets.join(", "),
                 self.expr(&rest).trim()
@@ -3054,6 +3133,10 @@ impl<'a> Cx<'a> {
                 q.push_str(&self.limit(&l, " "));
             }
             return Ok((q.trim_end().to_string(), true));
+        }
+        if whole.is_some() {
+            // `with_assign` saw an operator that no item assigns with.
+            return no("WITH before a SELECT that neither assigns variables nor returns a result set as understood here");
         }
         let mut kept: Vec<T> = ts
             .iter()
@@ -3069,6 +3152,53 @@ impl<'a> Cx<'a> {
             q.push_str(&self.limit(&l, "\n"));
         }
         Ok((q, false))
+    }
+
+    /// The value of the select-list item `@v op= e` (`op` at `item[eq]`):
+    /// the tokens of `@v op (e)`, so that it converts exactly as written
+    /// out. Made-up tokens are traced to `rule`; the operator stands where
+    /// `op=` stood.
+    fn compound_value(&mut self, item: &[T], eq: usize, rule: &'static str) -> R<Vec<T>> {
+        let var = &item[0];
+        let Some(op) = compound_assign_op(&item[eq].s) else {
+            return no("compound assignment operator");
+        };
+        let rest = &item[eq + 1..];
+        let rhs = trimmed(rest);
+        if rhs.is_empty() {
+            return no("incomplete statement");
+        }
+        if op == "^" {
+            return no(
+                "SELECT @v ^= e: T-SQL's ^ is exclusive or, PostgreSQL's is a power (use #)",
+            );
+        }
+        let (start, end) = (item[eq].pos.0, rhs[rhs.len() - 1].pos.1);
+        let space = || T::made(WHITESPACE, " ", start, rule);
+        let mut value = vec![var.clone(), space()];
+        let mut operator = T::made(OP, op, start, rule);
+        operator.pos = item[eq].pos;
+        value.push(operator);
+        // A comment between the operator and the value stays.
+        let lead = &rest[..rest.iter().position(T::sig).unwrap_or(0)];
+        if lead.iter().all(|t| t.k == WHITESPACE) {
+            value.push(space());
+        } else {
+            value.extend_from_slice(lead);
+        }
+        value.push(T::made(L_PAREN, "(", rhs[0].pos.0, rule));
+        value.extend_from_slice(rhs);
+        value.push(T::made(R_PAREN, ")", end, rule));
+        Ok(value)
+    }
+
+    /// The converted CTE list of a statement in front of its final SELECT,
+    /// with a space after it; empty without one.
+    fn cte_prefix(&mut self, whole: Option<&[T]>, ctes: Option<&[T]>) -> R<String> {
+        match (whole, ctes) {
+            (Some(w), Some(c)) => Ok(format!("{} ", self.with_list(w, c.len())?.trim_end())),
+            _ => Ok(String::new()),
+        }
     }
 
     /// The row limit clause that replaces TOP.
@@ -6730,7 +6860,9 @@ impl<'a> Cx<'a> {
                     .unwrap_or_default();
                 self.with_bit_cols(cols, |cx| cx.create_table(&ts))
             }
-            "UNIQUE" | "INDEX" | "CLUSTERED" | "NONCLUSTERED" => self.create_index(ts, &w1),
+            "UNIQUE" | "INDEX" | "CLUSTERED" | "NONCLUSTERED" | "COLUMNSTORE" => {
+                self.create_index(ts, &w1)
+            }
             "SCHEMA" => self.create_schema(&ts),
             "ROLE" => self.create_role(&ts),
             "SEQUENCE" => self.create_sequence(&ts, s[2..].to_vec()),
@@ -6768,6 +6900,8 @@ impl<'a> Cx<'a> {
             );
             return if t.is("COLUMNSTORE") {
                 impossible(sqldiff_units::impossible::COLUMNSTORE, why)
+            } else if t.is("XML") {
+                impossible(sqldiff_units::impossible::XML_INDEX, why)
             } else {
                 no(why)
             };
@@ -7779,6 +7913,16 @@ impl<'a> Cx<'a> {
                 continue;
             }
             if t.is("COLLATE") {
+                // DATABASE_DEFAULT names no collation of its own: the column
+                // has the database's default, as every converted PostgreSQL
+                // column without a COLLATE clause has.
+                if let Some(name) =
+                    next_sig(it, j).filter(|&p| !self.db2() && it[p].is("DATABASE_DEFAULT"))
+                {
+                    self.step_ts("tsql.table.collate-database-default", &it[j..=name]);
+                    j = name + 1;
+                    continue;
+                }
                 return no(self.pick(
                     "column COLLATE: choose a PostgreSQL collation (a nondeterministic ICU collation for case-insensitive)",
                     "column COLLATE: Db2 for i compares by the program's sort sequence (SRTSEQ), not per column",
@@ -10094,6 +10238,9 @@ impl<'a> Cx<'a> {
                     _ => format!("((EXTRACT(YEAR FROM {y}) - EXTRACT(YEAR FROM {x})) * 12 + EXTRACT(MONTH FROM {y}) - EXTRACT(MONTH FROM {x}))::int"),
                 }
             }
+            ("DATEDIFF", 3) if datediff_unit(&self.expr(a[0])).is_some() => {
+                return self.datediff_time(&a)
+            }
             ("DATEDIFF", 3) => {
                 self.note(Status::NotConverted, "tsql.datediff", "DATEDIFF counts boundaries crossed (DATEDIFF(year, '2024-12-31', '2025-01-01') = 1); PostgreSQL subtraction gives elapsed time. Needs a per-unit rewrite.");
                 return None;
@@ -11030,6 +11177,29 @@ fn type_tokens(dt: &sqldiff_equiv::catalog::DataType, at: usize, rule: &'static 
     ty
 }
 
+/// Where the final SELECT of `WITH … SELECT @v = …` starts: it assigns
+/// variables and creates no table.
+fn with_assign(ts: &[T]) -> Option<usize> {
+    let (_, v) = cte_list(ts)?;
+    let tail = &ts[v..];
+    (ts[v].is("SELECT") && !select_rows(tail) && find_word(tail, 0, "INTO").is_none()).then_some(v)
+}
+
+/// The operator `op` of a T-SQL compound assignment `op=`.
+fn compound_assign_op(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "+=" => "+",
+        "-=" => "-",
+        "*=" => "*",
+        "/=" => "/",
+        "%=" => "%",
+        "&=" => "&",
+        "|=" => "|",
+        "^=" => "^",
+        _ => return None,
+    })
+}
+
 /// Whether a SELECT returns its rows: it assigns no variable (`SELECT @v =
 /// …`) and has no INTO (`SELECT … INTO #t` creates a table).
 fn select_rows(ts: &[T]) -> bool {
@@ -11122,6 +11292,7 @@ fn autocommit_points(body: &SyntaxNode) -> Option<Vec<usize>> {
         match first_word(n).as_str() {
             "DECLARE" | "SET" | "PRINT" | "THROW" => true,
             "SELECT" => !tokens(n).iter().any(|t| t.is("INTO")),
+            "WITH" => with_assign(&tokens(n)).is_some(),
             _ => false,
         }
     }
@@ -11337,6 +11508,11 @@ fn continuation_points(body: &SyntaxNode) -> Option<Vec<(usize, bool)>> {
             // A bare RETURN as the last statement ends the body anyway.
             "RETURN" if toks.len() == 1 && std::ptr::eq(c, units.last()?) => {}
             "RETURN" | "BREAK" | "CONTINUE" => return None,
+            // A WITH list in front of an assigning SELECT reads only.
+            "WITH" if with_assign(&toks).is_some() => {
+                points.push((at, false));
+                wraps += 1;
+            }
             "SET" | "SELECT" => {
                 points.push((at, false));
                 wraps += 1;
@@ -11397,6 +11573,7 @@ fn txn_wrapper(body: &SyntaxNode) -> Option<(usize, usize)> {
             && match first_word(n).as_str() {
                 "DECLARE" | "SET" | "PRINT" => true,
                 "SELECT" => !tokens(n).iter().any(|t| t.is("INTO")),
+                "WITH" => with_assign(&tokens(n)).is_some(),
                 _ => false,
             }
     };
@@ -12282,6 +12459,19 @@ fn date_part(p: &str) -> Option<&'static str> {
     })
 }
 
+/// A DATEDIFF part of an hour or less that PostgreSQL converts: the part's
+/// name, `date_trunc`'s field and what scales the difference of the epoch
+/// seconds. Separate from `date_part`, which also serves DATEPART.
+fn datediff_unit(p: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match p.trim().to_ascii_lowercase().as_str() {
+        "hour" | "hh" => ("hour", "hour", " / 3600"),
+        "minute" | "mi" | "n" => ("minute", "minute", " / 60"),
+        "second" | "ss" | "s" => ("second", "second", ""),
+        "millisecond" | "ms" => ("millisecond", "milliseconds", " * 1000"),
+        _ => return None,
+    })
+}
+
 /// `ASM-PROCID-NAME`: `OBJECT_NAME(@@PROCID)` and `OBJECT_SCHEMA_NAME(@@PROCID)`
 /// become the routine's own name and schema as literals.
 const PROCID_NAME: &str = "OBJECT_NAME(@@PROCID) / OBJECT_SCHEMA_NAME(@@PROCID) become the routine's own name and schema as its header writes them: equal while SQL Server stores the routine under that name, letter for letter (it was not renamed with sp_rename, nor first created under a name of another letter case and then altered).";
@@ -12587,14 +12777,18 @@ impl Arith {
 
 /// The PostgreSQL to_char format that prints what CONVERT(varchar, x, style)
 /// prints, and the text's length: the engine's table, for a date or a
-/// datetime / datetime2 (smalldatetime and time are left out).
+/// datetime / datetime2, and for smalldatetime in styles 21 and 121 only
+/// (eval/builtins/2026-12-21-styles121). Time and datetimeoffset are left out.
 fn style_format(dt: Dt, style: u32) -> Option<(&'static str, u32)> {
-    let date_only = match dt {
-        Dt::Date => true,
-        Dt::DateTime | Dt::DateTime2(_) => false,
+    use sqldiff_equiv::equiv::canon::StyleTy;
+    let ty = match dt {
+        Dt::Date => StyleTy::Date,
+        Dt::DateTime => StyleTy::DateTime,
+        Dt::SmallDateTime if matches!(style, 21 | 121) => StyleTy::SmallDateTime,
+        Dt::DateTime2(p) => StyleTy::DateTime2(Some(p)),
         _ => return None,
     };
-    sqldiff_equiv::equiv::canon::style_format(date_only, style)
+    sqldiff_equiv::equiv::canon::style_format(ty, style)
 }
 
 /// A T-SQL built-in whose result is always a string, so `+` next to a call
@@ -13872,7 +14066,7 @@ impl Cx<'_> {
                 Some(_) => "a value that is not a date".into(),
                 None => "a value of unknown type".into(),
             };
-            return refuse(self, format!("style {style} of {of} has no checked to_char format (checked: 20, 120, 23, 102, 111, 112 of date, datetime and datetime2; 108 of datetime and datetime2)."));
+            return refuse(self, format!("style {style} of {of} has no checked to_char format (checked: 20, 120, 23, 102, 111, 112 of date, datetime and datetime2; 108 of datetime and datetime2; 21 and 121 of date, datetime, smalldatetime and datetime2(0) to datetime2(6))."));
         };
         let x = self.expr(a[1]).trim().to_string();
         let out = format!("to_char({x}, '{fmt}')");
@@ -13880,6 +14074,85 @@ impl Cx<'_> {
             Some(n) if n < width => format!("CAST({out} AS varchar({n}))"),
             _ => out,
         })
+    }
+
+    /// PostgreSQL: DATEDIFF(hour | minute | second | millisecond, x, y), the
+    /// unit boundaries crossed: the difference of the two values truncated to
+    /// the unit, as an int, an error on both sides when it does not fit
+    /// (SQL Server 2022 against PostgreSQL 18,
+    /// eval/builtins/2026-12-21-datediff). The CAST to timestamp keeps
+    /// `date_trunc` of a date away from its timestamptz overload, which
+    /// depends on the session time zone.
+    ///
+    /// Both operands must be known to be date, datetime, smalldatetime or
+    /// datetime2. Milliseconds also refuse every operand that may hold
+    /// datetime's 1/300 s ticks (`free_of_datetime_ticks`).
+    fn datediff_time(&mut self, a: &[&[T]]) -> Option<String> {
+        let (unit, field, scale) = datediff_unit(&self.expr(a[0]))?;
+        let why = if !a[1..].iter().all(|x| {
+            matches!(
+                self.expr_dt(x),
+                Some(Dt::Date | Dt::DateTime | Dt::SmallDateTime | Dt::DateTime2(_))
+            )
+        }) {
+            Some("converted only where both values are known to be date, datetime, smalldatetime or datetime2; a string, time, datetimeoffset or a value of unknown type is not.")
+        } else if unit == "millisecond" && !a[1..].iter().all(|x| self.free_of_datetime_ticks(x)) {
+            Some("not converted where a value is, or may be made from, a datetime: datetime counts 1/300 s (.997 is .99666…) and DATEDIFF reads those ticks, so the count can be off by one against the value PostgreSQL holds.")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            self.note(
+                Status::NotConverted,
+                "tsql.datediff",
+                &format!("DATEDIFF({unit}, …) is {why}"),
+            );
+            return None;
+        }
+        let x = self.expr(a[1]).trim().to_string();
+        let y = self.expr(a[2]).trim().to_string();
+        let at =
+            |v: &str| format!("EXTRACT(EPOCH FROM date_trunc('{field}', CAST({v} AS timestamp)))");
+        Some(format!("CAST(({} - {}){scale} AS integer)", at(&y), at(&x)))
+    }
+
+    /// Whether the value of `ts` cannot carry datetime's 1/300 s ticks: a
+    /// column, variable or literal of another type, SYSDATETIME(), or a CAST,
+    /// CONVERT or DATEADD to and from such a value. `CAST(d AS datetime2)` of
+    /// a datetime d keeps the ticks (.9966667). Anything else may.
+    fn free_of_datetime_ticks(&self, ts: &[T]) -> bool {
+        let ts = trimmed(ts);
+        let s = sig(ts);
+        let Some(&first) = s.first() else {
+            return false;
+        };
+        let t = &ts[first];
+        let last = ts.len() - 1;
+        if t.k == L_PAREN && matching(ts, first) == Some(last) {
+            return self.free_of_datetime_ticks(&ts[first + 1..last]);
+        }
+        let plain = matches!(
+            self.expr_dt(ts),
+            Some(Dt::Date | Dt::SmallDateTime | Dt::DateTime2(_) | Dt::Text)
+        );
+        match s.as_slice() {
+            [_, p, ..] if t.k == IDENT && ts[*p].k == L_PAREN && matching(ts, *p) == Some(last) => {
+                let a = split_commas(&ts[p + 1..last]);
+                let source = match (t.up().as_str(), a.len()) {
+                    ("CAST", 1) => match crate::tok::find_word(a[0], 0, "AS") {
+                        Some(at) => &a[0][..at],
+                        None => return false,
+                    },
+                    ("CONVERT", 2 | 3) => a[1],
+                    ("DATEADD", 3) => a[2],
+                    ("SYSDATETIME" | "SYSUTCDATETIME", 0) => return true,
+                    _ => return false,
+                };
+                plain && self.free_of_datetime_ticks(source)
+            }
+            // A literal, a variable or a (qualified) column name.
+            _ => plain && (s.len() == 1 || name_parts(ts).is_some()),
+        }
     }
 
     /// The DATEADD number as an integer, made the way T-SQL makes it: a
