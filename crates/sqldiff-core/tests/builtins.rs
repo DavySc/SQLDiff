@@ -371,12 +371,13 @@ fn datediff_of_an_hour_or_less() {
 /// equal.
 #[test]
 fn reads_of_a_datetime_column() {
+    const TICK: Want = Eq(&["ASM-DATETIME-TICK"]);
     let cases = [
-        ("DAY(Dt)", "EXTRACT(DAY FROM Dt)::int", Eq(&[])),
+        ("DAY(Dt)", "EXTRACT(DAY FROM Dt)::int", TICK),
         (
             "CONVERT(nvarchar(max), Dt, 20)",
             "to_char(Dt, 'YYYY-MM-DD HH24:MI:SS')",
-            Eq(&[]),
+            TICK,
         ),
     ];
     check_with_conversion(&cases);

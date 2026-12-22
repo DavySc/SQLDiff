@@ -337,3 +337,40 @@ fn seven_digits_against_six_is_not_proven_in_a_diff() {
     not_proven("datetime2(7)", "timestamp(6)", SELECT.0, SELECT.1);
     not_proven("time(7)", "time(6)", SELECT.0, SELECT.1);
 }
+
+/// The same gap for `datetime` against `timestamp(3)`: whatever reads the
+/// column in a conversion check rests on ASM-DATETIME-TICK, and says so.
+#[test]
+fn datetime_against_timestamp_3_names_the_assumption() {
+    let _ci = ci_collation_scope(true);
+    let named = |r: &Report| r.assumptions.iter().any(|a| a.id == "ASM-DATETIME-TICK");
+    for (a, b) in [
+        SELECT,
+        (
+            "SELECT DATEDIFF(day, Mix, T) AS x FROM dbo.M;",
+            "SELECT ((T)::date - (Mix)::date) AS x FROM M;",
+        ),
+        (
+            "SELECT Id FROM dbo.M WHERE Mix IS NULL;",
+            "SELECT Id FROM M WHERE Mix IS NULL;",
+        ),
+        (
+            "UPDATE dbo.M SET Mix = NULL WHERE Id = 1;",
+            "UPDATE M SET Mix = NULL WHERE Id = 1;",
+        ),
+    ] {
+        let r = shown_equal("datetime", "timestamp(3)", a, b);
+        assert!(named(&r), "{a}: {:?}", r.assumptions);
+        // datetime2(3) has no ticks: nothing to assume.
+        let r = shown_equal("datetime2(3)", "timestamp(3)", a, b);
+        assert!(!named(&r), "{a}: {:?}", r.assumptions);
+    }
+    // A statement that does not touch the column does not rest on it.
+    let r = shown_equal(
+        "datetime",
+        "timestamp(3)",
+        "SELECT Id, N FROM dbo.M;",
+        "SELECT Id, N FROM M;",
+    );
+    assert!(!named(&r), "{:?}", r.assumptions);
+}

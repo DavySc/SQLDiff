@@ -1209,8 +1209,9 @@ impl<'a> Canon<'a> {
     /// equivalent, whatever its term says (a `datetime` column read as a
     /// `date` one has the same term). A column only one catalog types is
     /// left as it is. A pair equal under ASM-FRACTIONAL-SECONDS (7 digits
-    /// against 6) records it. Only T-SQL against PostgreSQL. Clears the
-    /// columns recorded.
+    /// against 6) or ASM-DATETIME-TICK (`datetime` against `timestamp(3)`)
+    /// records it. Only T-SQL against PostgreSQL. Clears the columns
+    /// recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
         let peer = self.peer?;
@@ -1287,14 +1288,20 @@ impl<'a> Canon<'a> {
                     match pair.diff {
                         Some(d) => d.replace("{T}", "SQL Server").replace("{P}", "PostgreSQL"),
                         None => {
-                            // The 7th fraction digit the PostgreSQL column
-                            // cannot hold: a statement on the column rests
-                            // on it, whatever it computes (DATEDIFF, a
-                            // copy, a filter). Recorded here, at the column,
-                            // so that no function has to remember it.
-                            let seventh = super::table::asm::FRACTIONAL_SECONDS;
-                            if pair.asms.contains(&seventh) {
-                                self.assume(seventh);
+                            // What the types alone do not settle, the 7th
+                            // fraction digit a 6-digit column cannot hold or
+                            // datetime's 1/300 s tick: a statement on the
+                            // column rests on it, whatever it computes
+                            // (DATEDIFF, a copy, a filter). Recorded here,
+                            // at the column, so that no function has to
+                            // remember it.
+                            for rests_on in [
+                                super::table::asm::FRACTIONAL_SECONDS,
+                                super::table::asm::DATETIME_TICK,
+                            ] {
+                                if pair.asms.contains(&rests_on) {
+                                    self.assume(rests_on);
+                                }
                             }
                             continue;
                         }
