@@ -47,6 +47,21 @@ fn a_statement_that_can_fail_before_a_print_still_differs() {
     );
 }
 
+/// Only a string constant is one that cannot fail (#531): a PRINT of any
+/// other operand may, and the batch then goes on, even where the engine
+/// otherwise compares the PRINT.
+#[test]
+fn a_print_of_more_than_a_string_constant_can_fail() {
+    for operand in ["'a' + 'b'", "1"] {
+        let c = pg(&format!("PRINT {operand};\nPRINT 'done';\nGO\n"));
+        assert!(
+            finds(&c, "equiv.error-continues"),
+            "{operand}: {:#?}",
+            c.report.findings
+        );
+    }
+}
+
 /// A type the file creates itself is its own, even when PostgreSQL has a
 /// built-in of that name (`name`): no "is a PostgreSQL type" finding on the
 /// T-SQL side.
