@@ -775,15 +775,13 @@ fn a_case_has_the_type_of_its_else() {
         witness,
     ));
     check(&cases, Dialect::Postgres);
-    // A result of unknown type that is not NULL may be of any type (a
+    // A THEN of unknown type that is not NULL may be of any type (a
     // datetime read as text is 'May  6 2022  7:08AM' in SQL Server): the
-    // CASE or COALESCE has no type, and the store names ASM-UNTYPED-STORE.
+    // CASE does not take its ELSE's type, and the store names
+    // ASM-UNTYPED-STORE, as before #526.
     for set in [
         "S = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE '20220101' END",
-        "S = CASE WHEN Q = 1 THEN '20220101' ELSE (SELECT x FROM Nope) END",
         "S = CASE WHEN Q = 1 THEN NULL WHEN Q = 2 THEN (SELECT x FROM Nope) ELSE S END",
-        "S = COALESCE((SELECT x FROM Nope), 'x')",
-        "S = COALESCE(S, (SELECT x FROM Nope))",
         "T = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE T END",
     ] {
         let (a, b) = update(set);
@@ -791,6 +789,36 @@ fn a_case_has_the_type_of_its_else() {
         assert!(
             r.assumptions.iter().any(|x| x.id == "ASM-UNTYPED-STORE"),
             "{set}: {:?} {:?}",
+            r.verdict(),
+            r.assumptions
+        );
+    }
+    // A COALESCE or CASE with a typed result keeps that type beside a value
+    // of unknown type, so what reads it still sees a datetime or a
+    // uniqueidentifier: a datetime as text is 'May  6 2022  7:08AM' in SQL
+    // Server and '2022-05-06 07:08:09' in PostgreSQL, and the two order a
+    // uniqueidentifier differently. Neither pair may be equal.
+    for (a, b) in [
+        (
+            "!CREATE PROCEDURE dbo.c @t datetime, @s varchar(30) OUTPUT AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; SET @s = CAST(COALESCE((SELECT b FROM dbo.X WHERE id = 1), @t) AS varchar(30)); END;",
+            "!CREATE PROCEDURE c(t timestamp(3), INOUT s varchar(30)) LANGUAGE plpgsql AS $$ BEGIN s := CAST(COALESCE((SELECT b FROM X WHERE id = 1), t) AS varchar(30)); END $$;",
+        ),
+        (
+            "!CREATE PROCEDURE dbo.d @u uniqueidentifier AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; UPDATE dbo.Y SET v = 1 WHERE COALESCE(b, @u) < c; END;",
+            "!CREATE PROCEDURE d(u uuid) LANGUAGE plpgsql AS $$ BEGIN UPDATE Y SET v = 1 WHERE COALESCE(b, u) < c; END $$;",
+        ),
+        (
+            "!CREATE PROCEDURE dbo.e @u uniqueidentifier, @n int AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; UPDATE dbo.Y SET v = 1 WHERE CASE WHEN @n = 1 THEN @u ELSE b END < c; END;",
+            "!CREATE PROCEDURE e(u uuid, n integer) LANGUAGE plpgsql AS $$ BEGIN UPDATE Y SET v = 1 WHERE CASE WHEN n = 1 THEN u ELSE b END < c; END $$;",
+        ),
+    ] {
+        let r = run(a, b, Dialect::Postgres, false);
+        assert!(
+            !matches!(
+                r.verdict(),
+                Verdict::Equal | Verdict::EqualUnderAssumptions
+            ),
+            "{a}: {:?} {:?}",
             r.verdict(),
             r.assumptions
         );

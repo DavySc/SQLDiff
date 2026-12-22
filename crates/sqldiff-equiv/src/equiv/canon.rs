@@ -379,18 +379,10 @@ fn not_whole(t: Ty) -> Ty {
 ///   unknown type may have a fraction, so integers beside one are untyped
 ///   as a whole.
 /// - Integers take the widest width.
-/// - Beside a value of unknown type that is not a NULL constant, a type that
-///   is not a number is no type at all.
 fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
     let first = first?;
     if !first.is_numeric() {
-        // A value of unknown type (not a NULL constant) may be of any type:
-        // the whole has no known type, so what stores it says so
-        // (ASM-UNTYPED-STORE) rather than take the first type for all.
-        let unknown = |(t, ty): &(Term, Option<Ty>)| {
-            ty.is_none() && t.atom() != Some("null") && !t.is("null")
-        };
-        return (!vals.iter().any(unknown)).then_some(first);
+        return Some(first);
     }
     let mut tys = Vec::new();
     for (t, ty) in vals {
@@ -2521,9 +2513,16 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
-                // The first typed result, the ELSE included: a CASE whose
-                // THEN results are all NULL has its ELSE's type (#526).
-                let ty = vals.iter().find_map(|v| v.1);
+                // The first typed THEN result. A CASE whose THEN results
+                // are all NULL constants has its ELSE's type (#526); with a
+                // THEN of unknown type it has none, whatever the ELSE.
+                let null = |v: &(Term, Option<Ty>)| v.0.atom() == Some("null") || v.0.is("null");
+                let thens = &vals[..whens.len()];
+                let ty = if thens.iter().all(null) {
+                    vals.iter().find_map(|v| v.1)
+                } else {
+                    thens.iter().find_map(|v| v.1)
+                };
                 let ty = self.widen_float(branches_ty(ty, &vals), &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
