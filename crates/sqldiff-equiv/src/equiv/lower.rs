@@ -304,6 +304,9 @@ pub struct Unit {
     pub kind: UnitKind,
     pub params: Vec<Param>,
     pub returns: Option<Ty>,
+    /// The declared type of `returns` as written (`returns` folds precisions
+    /// and offsets away).
+    pub returns_decl: Option<Type>,
     /// Declared RETURNS TABLE columns and their types.
     pub ret_cols: Vec<(String, Option<Ty>)>,
     /// The declared types of `ret_cols` as written.
@@ -497,6 +500,7 @@ fn empty(d: Dialect) -> Unit {
         kind: UnitKind::Script,
         params: Vec::new(),
         returns: None,
+        returns_decl: None,
         ret_cols: Vec::new(),
         ret_types: Vec::new(),
         results: Vec::new(),

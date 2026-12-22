@@ -669,3 +669,100 @@ fn shown_same_as_before(ms: &str, pg: &str, a: &str, b: &str) {
         "{ms}/{pg}: {said:?}\n  {a}\n  {b}"
     );
 }
+
+/// Routines that differ only in the declared type of parameter 1 (an input,
+/// an OUTPUT parameter) or of the return value of a scalar function.
+fn signatures(ms: &str, pg: &str) -> [(String, String); 3] {
+    let proc = |out: &str| {
+        format!("CREATE PROCEDURE dbo.p @p {ms} {out}\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DELETE FROM dbo.M WHERE Id = 1;\nEND\n")
+    };
+    let pg_proc = |out: &str| {
+        format!("CREATE PROCEDURE p({out} p_p {pg}) LANGUAGE plpgsql AS $$\nBEGIN\n  DELETE FROM M WHERE Id = 1;\nEND;\n$$;\n")
+    };
+    [
+        (proc(""), pg_proc("")),
+        (proc("OUTPUT"), pg_proc("INOUT")),
+        (
+            format!("CREATE FUNCTION dbo.f (@d int) RETURNS {ms} AS\nBEGIN\n  RETURN NULL;\nEND\n"),
+            format!("CREATE FUNCTION f(p_d int) RETURNS {pg} LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN NULL;\nEND;\n$$;\n"),
+        ),
+    ]
+}
+
+/// Issue #535 item 9: parameters and return values were compared by type
+/// family only. A date or time pair the table rule calls a difference is not
+/// shown equivalent, in a conversion check too: ASM-DATETIME-TICK leaves
+/// parameters out, and ASM-ARGUMENT-LENGTHS says nothing about ticks or
+/// offsets.
+#[test]
+fn date_and_time_parameters_and_returns_are_judged_by_their_declared_types() {
+    for ci in [true, false] {
+        let _ci = ci_collation_scope(ci);
+        for (ms, pg) in [
+            ("datetime", "timestamp(3)"),
+            ("datetime", "timestamp"),
+            ("smalldatetime", "timestamp(0)"),
+            ("datetimeoffset", "timestamptz"),
+            // The same family and digits, and the offset is still lost.
+            ("datetimeoffset(6)", "timestamptz(6)"),
+            ("datetime2(7)", "timestamp(3)"),
+            ("datetime2(3)", "timestamp(6)"),
+            ("datetime2(6)", "timestamp(3)"),
+            ("time(3)", "time(0)"),
+        ] {
+            for (a, b) in signatures(ms, pg) {
+                let r = run("int", "integer", &a, &b);
+                assert!(!equal(&r), "{ci} {ms}/{pg}: equal\n{a}");
+                assert!(
+                    r.unknown_reasons
+                        .iter()
+                        .any(|s| s.contains("types that keep values differently")),
+                    "{ms}/{pg}: {:?}",
+                    r.unknown_reasons
+                );
+            }
+        }
+        // What the table rule accepts, and the sizes ASM-ARGUMENT-LENGTHS
+        // and ASM-RETURN-LENGTHS cover, are as before.
+        for (ms, pg) in [
+            ("datetime2(3)", "timestamp(3)"),
+            ("datetime2(6)", "timestamp"),
+            ("date", "date"),
+            ("int", "integer"),
+            ("int", "bigint"),
+            ("bit", "boolean"),
+            ("uniqueidentifier", "uuid"),
+            ("nvarchar(10)", "varchar(20)"),
+            ("varbinary(8)", "bytea"),
+            ("decimal(10, 4)", "numeric(10, 2)"),
+        ] {
+            for (a, b) in signatures(ms, pg) {
+                shown_equal("int", "integer", &a, &b);
+            }
+        }
+    }
+}
+
+/// The same pairs for a local variable, which `script::local_pair` already
+/// judged by the declared types (issue #535 item 9).
+#[test]
+fn date_and_time_variables_are_judged_by_their_declared_types() {
+    let _ci = ci_collation_scope(true);
+    for (ms, pg) in [
+        ("datetime", "timestamp(3)"),
+        ("smalldatetime", "timestamp(0)"),
+        ("datetimeoffset", "timestamptz"),
+    ] {
+        let a = format!("CREATE PROCEDURE dbo.p\nAS\nBEGIN\n  SET NOCOUNT ON;\n  DECLARE @v {ms};\n  SET @v = GETDATE();\n  UPDATE dbo.M SET N = 1 WHERE @v IS NULL;\nEND\n");
+        let b = format!("CREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nDECLARE v {pg};\nBEGIN\n  v := statement_timestamp();\n  UPDATE M SET N = 1 WHERE v IS NULL;\nEND;\n$$;\n");
+        let r = run("int", "integer", &a, &b);
+        assert!(!equal(&r), "{ms}/{pg}");
+        assert!(
+            r.unknown_reasons
+                .iter()
+                .any(|s| s.contains("declared types store values differently")),
+            "{ms}/{pg}: {:?}",
+            r.unknown_reasons
+        );
+    }
+}

@@ -208,22 +208,27 @@ fn values_on_ticks_stay_equal_under_the_assumption() {
         "SELECT Id, ((B)::date - (Dt)::date) AS x FROM M",
     );
     clean(&a, &b);
-    for (a, b) in [
-        proc(
-            "@d datetime",
-            "UPDATE dbo.M SET Dt = @d, D2 = Dt WHERE Dt < @d;",
-            "p_d timestamp(3)",
-            "UPDATE M SET Dt = p_d, D2 = Dt WHERE Dt < p_d;",
-        ),
-        proc(
-            "",
-            "UPDATE dbo.M SET Dt = '2020-01-01 00:00:00.010', D2 = NULL WHERE Dt = Day;",
-            "",
-            "UPDATE M SET Dt = '2020-01-01 00:00:00.010', D2 = NULL WHERE Dt = Day;",
-        ),
-    ] {
-        clean(&a, &b);
-    }
+    let (a, b) = proc(
+        "",
+        "UPDATE dbo.M SET Dt = '2020-01-01 00:00:00.010', D2 = NULL WHERE Dt = Day;",
+        "",
+        "UPDATE M SET Dt = '2020-01-01 00:00:00.010', D2 = NULL WHERE Dt = Day;",
+    );
+    clean(&a, &b);
+    // A datetime parameter is not under the assumption: a caller passing
+    // .001 stores .000 in SQL Server and .001 in PostgreSQL (issue #535
+    // item 9).
+    let (a, b) = proc(
+        "@d datetime",
+        "UPDATE dbo.M SET Dt = @d, D2 = Dt WHERE Dt < @d;",
+        "p_d timestamp(3)",
+        "UPDATE M SET Dt = p_d, D2 = Dt WHERE Dt < p_d;",
+    );
+    let r = run(&a, &b);
+    assert!(
+        !matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions),
+        "{a}"
+    );
     // GETDATE() is a datetime: whatever else is unproven about the clock,
     // it is not said to break the tick.
     let (a, b) = proc(
