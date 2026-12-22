@@ -369,7 +369,8 @@ fn not_whole(t: Ty) -> Ty {
 
 /// The type of a value that is one of several (the branches of a CASE, the
 /// arguments of COALESCE): `first`, the type of the first typed one, unless
-/// the others say more about numbers.
+/// the others say more: about numbers, below, and about strings, binary
+/// strings and times in `joined_ty`.
 /// - Numbers of several kinds, or decimals of several precisions or scales,
 ///   give the wider kind in both dialects: a float if one is a float, else
 ///   a decimal of unknown scale. So an integer first branch does not make a
@@ -382,7 +383,7 @@ fn not_whole(t: Ty) -> Ty {
 fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
     let first = first?;
     if !first.is_numeric() {
-        return Some(first);
+        return joined_ty(first, vals);
     }
     let mut tys = Vec::new();
     for (t, ty) in vals {
@@ -420,6 +421,72 @@ fn branches_ty(first: Option<Ty>, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
         return Some(first);
     }
     Some(Ty::of(Fam::Exact))
+}
+
+/// `branches_ty` of values that are not numbers. The result holds every
+/// value: the longest length or finest precision of any, unbounded or
+/// unknown if one is (`ISNULL(a, ...)` cuts it to `a`'s type only if it fits
+/// there, #535), and the wider of date, timestamp and timestamptz. Beside a
+/// value of unknown type or of another kind, `first` with no length or
+/// precision, so that what reads it still sees its kind. A NULL constant adds
+/// nothing, and neither does a string literal beside a value that is not a
+/// string, which converts it.
+fn joined_ty(first: Ty, vals: &[(Term, Option<Ty>)]) -> Option<Ty> {
+    let time = |f: Fam| match f {
+        Fam::Date => Some(0),
+        Fam::Timestamp => Some(1),
+        Fam::TimestampTz => Some(2),
+        _ => None,
+    };
+    let string = |f: Fam| matches!(f, Fam::Char | Fam::VarChar | Fam::Text);
+    if !(string(first.fam) || time(first.fam).is_some())
+        && !matches!(first.fam, Fam::Binary | Fam::Time)
+    {
+        return Some(first);
+    }
+    let literal = |t: &Term| t.is("str");
+    let converts = vals
+        .iter()
+        .any(|(t, ty)| !literal(t) && ty.is_some_and(|ty| !string(ty.fam)));
+    let open = Some(Ty { len: None, ..first });
+    let mut tys = Vec::new();
+    for (t, ty) in vals {
+        if t.atom() == Some("null") || t.is("null") || (converts && literal(t)) {
+            continue;
+        }
+        let Some(ty) = ty else { return open };
+        tys.push(*ty);
+    }
+    // Only literals and NULLs beside `first`.
+    let Some(mut all) = tys.first().copied() else {
+        return Some(first);
+    };
+    for ty in &tys[1..] {
+        if ty.fam != all.fam {
+            if string(ty.fam) && string(all.fam) {
+                if ty.fam == Fam::Text {
+                    all.fam = Fam::Text;
+                }
+            } else {
+                match (time(all.fam), time(ty.fam)) {
+                    (Some(x), Some(y)) => {
+                        if y > x {
+                            all = *ty;
+                        }
+                        continue;
+                    }
+                    _ => return open,
+                }
+            }
+        }
+        all.len = all.len.zip(ty.len).map(|(x, y)| x.max(y));
+        // Ticks (`datetime` 1/300 s, `smalldatetime` minutes) are coarser
+        // than a count of digits, which has no scale.
+        if time(all.fam).is_some() || all.fam == Fam::Time {
+            all.scale = all.scale.zip(ty.scale).map(|(x, y)| x.max(y));
+        }
+    }
+    Some(all)
 }
 
 /// A single-precision float type (`real`, `float(24)`).
@@ -1303,7 +1370,7 @@ impl<'a> Canon<'a> {
 
     /// Catalog name of a table key: without its occurrence number and schema
     /// (the catalog is keyed by table name).
-    fn base_table(t: &str) -> &str {
+    pub(super) fn base_table(t: &str) -> &str {
         let t = t.split('#').next().unwrap_or(t);
         if t.starts_with('"') {
             return t;
@@ -1474,8 +1541,10 @@ impl<'a> Canon<'a> {
                 );
             }
         }
+        // A CASE or COALESCE may give the datetime column whatever finer
+        // type the other branches give it.
         Grain {
-            tick: tick.or_else(|| inner.tick.filter(|_| time && tick_ty)),
+            tick: tick.or_else(|| inner.tick.filter(|_| pass || time && tick_ty)),
             fine: fine.or_else(|| inner.fine.filter(|_| pass)),
             seven: seven.or_else(|| inner.seven.filter(|_| pass)),
             clock: clock || (pass && inner.clock),
@@ -1568,7 +1637,9 @@ impl<'a> Canon<'a> {
     /// records it, and so does a pair where one column accepts values the
     /// other rejects (ASM-COLUMN-RANGE). Where the statement itself does what
     /// a time assumption says no value does (`Break`), the reason is kept for
-    /// `take_breaks`. Only T-SQL against PostgreSQL. Clears the columns
+    /// `take_breaks`. A statement that computes with an integer column
+    /// PostgreSQL holds in a wider type is not shown equivalent either
+    /// (`int_width`). Only T-SQL against PostgreSQL. Clears the columns
     /// recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
@@ -1631,6 +1702,9 @@ impl<'a> Canon<'a> {
         type Decls = BTreeMap<String, Option<Type>>;
         let mut read: BTreeMap<String, (Decls, Decls)> = BTreeMap::new();
         let mut reasons = Vec::new();
+        // The integer columns, and the words for each pair's types.
+        let mut widths = super::int_width::Widths::new();
+        let mut typed: BTreeMap<super::int_width::Column, String> = BTreeMap::new();
         for (table, col) in &cols {
             let (ours, others) = read.entry(table.clone()).or_insert_with(|| {
                 (
@@ -1643,6 +1717,21 @@ impl<'a> Canon<'a> {
                 continue;
             };
             let (t, p) = if tsql { (own, theirs) } else { (theirs, own) };
+            let text = |t: &Type| {
+                let name = t.name.to_lowercase();
+                if t.args.is_empty() {
+                    name
+                } else {
+                    format!("{name}({})", t.args.join(", ").to_lowercase())
+                }
+            };
+            let described = || {
+                format!(
+                    "column {table}.{col} is {} in SQL Server and {} in PostgreSQL",
+                    text(t),
+                    text(p)
+                )
+            };
             if super::table::unread_pair(t, p) {
                 continue;
             }
@@ -1652,6 +1741,15 @@ impl<'a> Canon<'a> {
             ) {
                 (Some(t), Some(p)) => {
                     use super::table::Ty as T;
+                    let bits = |t: &T| match t {
+                        T::TinyInt => Some(8),
+                        T::Int(bits) => Some(u32::from(*bits)),
+                        _ => None,
+                    };
+                    if let (Some(x), Some(y)) = (bits(&t), bits(&p)) {
+                        widths.insert((table.clone(), col.clone()), (x, y));
+                        typed.insert((table.clone(), col.clone()), described());
+                    }
                     match (&t, &p) {
                         (T::DateTime, T::Timestamp(3)) => {
                             tick_pairs.insert((table.clone(), col.clone()));
@@ -1694,19 +1792,14 @@ impl<'a> Canon<'a> {
                 }
                 _ => "these column types are not compared".into(),
             };
-            let text = |t: &Type| {
-                let name = t.name.to_lowercase();
-                if t.args.is_empty() {
-                    name
-                } else {
-                    format!("{name}({})", t.args.join(", ").to_lowercase())
-                }
-            };
-            reasons.push(format!(
-                "column {table}.{col} is {} in SQL Server and {} in PostgreSQL: {why}",
-                text(t),
-                text(p)
-            ));
+            reasons.push(format!("{}: {why}", described()));
+        }
+        if let Some((column, used)) = super::int_width::computed(term, &widths) {
+            if let Some(described) = typed.get(&column) {
+                reasons.push(format!(
+                    "{described}: the statement computes with it ({used}), where PostgreSQL's wider type may give another result (SQL Server overflows first) or no operator at all"
+                ));
+            }
         }
         for b in breaks {
             match b {
@@ -1957,6 +2050,13 @@ impl<'a> Canon<'a> {
             scale,
             ..ty
         }
+    }
+
+    /// `vals` with clock reads typed (`clock_ty`).
+    fn clocked(&self, vals: &[(Term, Option<Ty>)]) -> Vec<(Term, Option<Ty>)> {
+        vals.iter()
+            .map(|(t, ty)| (t.clone(), ty.map(|ty| self.clock_ty(t, ty))))
+            .collect()
     }
 
     /// Whether a value of type `src` is stored in `dst` unchanged. A string,
@@ -2911,7 +3011,7 @@ impl<'a> Canon<'a> {
                 } else {
                     thens.iter().find_map(|v| v.1)
                 };
-                let ty = self.widen_float(branches_ty(ty, &vals), &vals);
+                let ty = self.widen_float(branches_ty(ty, &self.clocked(&vals)), &vals);
                 let mut vals = vals.into_iter().map(|v| v.0);
                 for w in conds {
                     kids.push(n("when", vec![w, vals.next().unwrap()]));
@@ -3864,7 +3964,8 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut args) {
                     return Ok((err, None));
                 }
-                let ty = self.widen_float(branches_ty(args.iter().find_map(|x| x.1), &args), &args);
+                let first = args.iter().find_map(|x| x.1);
+                let ty = self.widen_float(branches_ty(first, &self.clocked(&args)), &args);
                 portable("coalesce", args, ty)
             }
             // NULLIF(a, b): NULL when a = b, else a, in both dialects.
@@ -4004,6 +4105,12 @@ impl<'a> Canon<'a> {
                         && matches!(y.fam, Fam::Timestamp | Fam::TimestampTz | Fam::Time)
                         && y.len.is_none()
                         && (x.len.is_none() || k.len.is_none() || (getdate && x.scale.is_none())));
+                // Nor for a CASE or COALESCE of strings of no one length: a
+                // branch of unknown type leaves it without one (`joined_ty`).
+                let unsure = unsure
+                    || (bty.is_some_and(|y| y.is_string() && y.len.is_none())
+                        && (b.is("case")
+                            || (b.is("fn") && b.kid(0).and_then(Term::atom) == Some("coalesce"))));
                 if fits {
                     portable("coalesce", args, first_ty)
                 } else if let (Some(x), false) = (first_ty.filter(|_| bty.is_some()), unsure) {

@@ -520,10 +520,11 @@ fn a_date_literal_against_a_timestamp_variable() {
     }
 }
 
-/// The same against a parameter of T-SQL datetime or smalldatetime, which
-/// read a literal their own way: milliseconds round to 1/300 s and seconds
-/// to minutes, where PostgreSQL's timestamp(3) and timestamp(0) parameters
-/// compare the literal as written. Only a literal both read alike is equal.
+/// The same against a parameter. A T-SQL datetime or smalldatetime one rounds
+/// what the caller passes to 1/300 s or to the minute, where PostgreSQL's
+/// timestamp(3) and timestamp(0) keep it, so no literal makes the two equal:
+/// `'2021-12-31 23:59:59.999'` passed is 2022-01-01 to SQL Server and passes
+/// `@o >= '20220101'` there only (issue #535 item 9).
 #[test]
 fn a_date_literal_against_a_datetime_parameter() {
     let run = |ms: &str, pg: &str, lit: &str| {
@@ -545,24 +546,12 @@ fn a_date_literal_against_a_datetime_parameter() {
         );
         matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions)
     };
-    assert!(run("datetime", "timestamp(3)", "'20220101'"));
-    assert!(run("smalldatetime", "timestamp(0)", "'20220101'"));
+    assert!(!run("datetime", "timestamp(3)", "'20220101'"));
+    assert!(!run("smalldatetime", "timestamp(0)", "'20220101'"));
     assert!(run(
         "datetime2(3)",
         "timestamp(3)",
         "'2022-01-01 10:00:00.123'"
-    ));
-    // .123 is .123333… in datetime.
-    assert!(!run(
-        "datetime",
-        "timestamp(3)",
-        "'2022-01-01 10:00:00.123'"
-    ));
-    // 10:00:31 is 10:01 in smalldatetime.
-    assert!(!run(
-        "smalldatetime",
-        "timestamp(0)",
-        "'2022-01-01 10:00:31'"
     ));
     // SQL Server reads seven digits, PostgreSQL rounds to six.
     assert!(!run(

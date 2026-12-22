@@ -1056,6 +1056,14 @@ pub(super) fn variable_facts(ua: &Unit, ub: &Unit, sa: &Side<'_>) -> Vec<Result<
             let (Some(tx), Some(ty)) = (x.ty, y.ty) else {
                 return Err("a parameter type was not read".to_string());
             };
+            if super::declared_temporal(
+                (ua.dialect, x.decl.as_ref()),
+                (ub.dialect, y.decl.as_ref()),
+            )
+            .is_some_and(|c| c.diff.is_some() || !c.asms.is_empty())
+            {
+                return Err("the declared parameter types store values differently".to_string());
+            }
             let pg = [(ua.dialect, tx), (ub.dialect, ty)]
                 .into_iter()
                 .find(|(d, _)| *d == Dialect::Postgres);

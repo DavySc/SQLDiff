@@ -283,6 +283,7 @@ impl Opts<'_> {
                         u.uncovered.push((r, format!("RETURNS {}", ty.name)));
                     }
                     u.returns = Some(Ty::from_type(&ty, d, false));
+                    u.returns_decl = Some(ty);
                     i += p.i;
                 }
                 Err(_) => {

@@ -21,6 +21,7 @@ pub mod geography;
 mod geography_area;
 pub mod goto;
 pub mod identity;
+mod int_width;
 mod known_bytes;
 pub mod like;
 pub mod literal;
@@ -4802,9 +4803,9 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
         {
             out.assume(asm::make(call::asms::PARAM_TYPMOD));
         }
-        seven_digits(
-            (ua.dialect, x.ty),
-            (ub.dialect, y.ty),
+        temporal_types(
+            (ua.dialect, x.ty, x.decl.as_ref()),
+            (ub.dialect, y.ty, y.decl.as_ref()),
             &format!("parameter {}", i + 1),
             out,
         );
@@ -4832,9 +4833,9 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
             ));
         }
     }
-    seven_digits(
-        (ua.dialect, ua.returns),
-        (ub.dialect, ub.returns),
+    temporal_types(
+        (ua.dialect, ua.returns, ua.returns_decl.as_ref()),
+        (ub.dialect, ub.returns, ub.returns_decl.as_ref()),
         "the return value",
         out,
     );
@@ -4852,34 +4853,62 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
     }
 }
 
-/// A parameter or return value typed `datetime2(7)` or `time(7)` in T-SQL,
-/// which PostgreSQL keeps with 6 fraction digits whatever typmod it writes:
-/// the routine then rests on ASM-FRACTIONAL-SECONDS in a conversion check,
-/// and in a diff it is not shown equivalent, as for a column pair or a local
-/// variable of those types (issue #536).
-fn seven_digits(
-    x: (Dialect, Option<schema::Ty>),
-    y: (Dialect, Option<schema::Ty>),
-    what: &str,
-    out: &mut Outcome,
-) {
+/// One side of a signature: its dialect, the type family and the type as
+/// declared.
+type Declared<'a> = (Dialect, Option<schema::Ty>, Option<&'a ast::Type>);
+
+/// A date or time parameter or return value, judged by the declared types as
+/// a local variable is (`table::types`: the column rule without
+/// ASM-DATETIME-TICK, whose text leaves parameters out). The type families
+/// alone let `datetime` pass for `timestamp(3)` and `datetimeoffset` for
+/// `timestamptz`, and no length assumption covers 1/300 s ticks, rounding to
+/// the minute, fraction digits or an offset (issue #535 item 9). So a pair
+/// `table::types` calls a difference is not shown equivalent, and
+/// `datetime2(7)` or `time(7)` against 6 digits rests on
+/// ASM-FRACTIONAL-SECONDS in a conversion check (issue #536). Other types,
+/// and pairs `table::types` does not read, are left to the family comparison.
+fn temporal_types(x: Declared<'_>, y: Declared<'_>, what: &str, out: &mut Outcome) {
+    // Different families are reported by the caller.
+    if x.1.map(|t| t.fam) != y.1.map(|t| t.fam) {
+        return;
+    }
+    let Some(c) = declared_temporal((x.0, x.2), (y.0, y.2)) else {
+        return;
+    };
+    match c.diff {
+        Some(why) => out.unknown_reasons.push(format!(
+            "{what} is declared with types that keep values differently: {}",
+            why.replace("{T}", "SQL Server")
+                .replace("{P}", "PostgreSQL")
+                .replace("in the column", "in it")
+        )),
+        None => {
+            for a in c.asms {
+                out.assume(asm::make(a));
+            }
+        }
+    }
+}
+
+/// `table::types` of a T-SQL date or time type and the PostgreSQL type it is
+/// declared as on the other side; `None` for any other pair.
+fn declared_temporal(
+    x: (Dialect, Option<&ast::Type>),
+    y: (Dialect, Option<&ast::Type>),
+) -> Option<table::TyCmp> {
     let (t, p) = match (x.0, y.0) {
         (Dialect::Tsql, Dialect::Postgres) => (x.1, y.1),
         (Dialect::Postgres, Dialect::Tsql) => (y.1, x.1),
-        _ => return,
+        _ => return None,
     };
-    let (Some(t), Some(p)) = (t, p) else { return };
-    let time = |f| matches!(f, schema::Fam::Timestamp | schema::Fam::Time);
-    if !(time(t.fam) && t.fam == p.fam && t.len == Some(7)) {
-        return;
-    }
-    if compare::ci_collation() {
-        out.assume(asm::make(table::asm::FRACTIONAL_SECONDS));
-    } else {
-        out.unknown_reasons.push(format!(
-            "{what} keeps 7 fraction digits of the seconds in SQL Server and 6 in PostgreSQL, so 00:00:00.1111111 is passed differently"
-        ));
-    }
+    let t = table::catalog_type(t?, Dialect::Tsql)?;
+    let p = table::catalog_type(p?, Dialect::Postgres)?;
+    use table::Ty as T;
+    matches!(
+        t,
+        T::Time(_) | T::DateTime | T::SmallDateTime | T::DateTime2(_) | T::DateTimeOffset(_)
+    )
+    .then(|| table::types(&t, &p))
 }
 
 /// A bit (an integer of one bit, only T-SQL has one) against a boolean.

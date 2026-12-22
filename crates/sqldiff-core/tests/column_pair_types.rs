@@ -553,3 +553,216 @@ fn a_wider_column_names_the_range_assumption() {
         assert!(!named(&r), "{ms}/{pg}: {:?}", r.assumptions);
     }
 }
+
+/// `q` in both dialects, the same text but for the schema.
+fn both(q: &str) -> (String, String) {
+    (q.replace("{S}", "dbo."), q.replace("{S}", ""))
+}
+
+/// Issue #541: what is computed from an integer column overflows, or has no
+/// operator, at the width of its type, which is wider in PostgreSQL.
+#[test]
+fn computing_with_a_wider_integer_column_is_not_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    for q in [
+        "SELECT Mix + 1 AS x FROM {S}M;",
+        "SELECT 1 + Mix AS x FROM {S}M;",
+        "SELECT Mix - N AS x FROM {S}M;",
+        "SELECT Mix * Mix AS x FROM {S}M;",
+        "SELECT -Mix AS x FROM {S}M;",
+        "SELECT Mix / -1 AS x FROM {S}M;",
+        "SELECT Mix / N AS x FROM {S}M;",
+        "SELECT Mix % N AS x FROM {S}M;",
+        "SELECT Mix / 2 * 3 AS x FROM {S}M;",
+        "SELECT Id FROM {S}M WHERE Mix + 1 > 0;",
+        "SELECT CASE WHEN Id = 1 THEN Mix ELSE 0 END + 1 AS x FROM {S}M;",
+        "SELECT COALESCE(Mix, 0) * 3 AS x FROM {S}M;",
+        "SELECT MAX(Mix) + 1 AS x FROM {S}M;",
+        "SELECT (SELECT Mix FROM {S}M WHERE Id = 1) + 1 AS x;",
+        "SELECT d.x + 1 AS y FROM (SELECT Mix AS x FROM {S}M) AS d;",
+        "WITH c AS (SELECT Mix FROM {S}M) SELECT Mix + 1 AS y FROM c;",
+        "UPDATE {S}M SET Mix = Mix + 1;",
+        "DELETE FROM {S}M WHERE Mix * 2 > 10;",
+    ] {
+        let (a, b) = both(q);
+        // The catalog reads T-SQL `int` as `integer`, and says so.
+        not_proven("integer", "bigint", &a, &b);
+        // The same type on both sides computes alike, as before.
+        shown_same_as_before("int", "integer", &a, &b);
+        shown_same_as_before("bigint", "bigint", &a, &b);
+    }
+    for q in [
+        "SELECT Mix + Mix AS x FROM {S}M;",
+        "SELECT Mix * Mix AS x FROM {S}M;",
+        "SELECT -Mix AS x FROM {S}M;",
+    ] {
+        let (a, b) = both(q);
+        not_proven("smallint", "integer", &a, &b);
+    }
+}
+
+/// Where the column's own type shows in no result, the statement is judged
+/// as before: it is carried, compared, or computed in the same type on both
+/// sides (a `smallint` or `tinyint` beside an int is computed in int).
+#[test]
+fn a_wider_integer_column_that_is_only_carried_or_compared_is_shown_equal() {
+    let _ci = ci_collation_scope(true);
+    for (ms, pg) in [("int", "bigint"), ("tinyint", "smallint")] {
+        for q in [
+            "SELECT Mix FROM {S}M;",
+            "SELECT Id FROM {S}M WHERE Mix IS NOT NULL AND Mix = N;",
+            "SELECT Id FROM {S}M WHERE Mix = 3000000000 OR Mix IN (1, N);",
+            "SELECT Id FROM {S}M WHERE Mix BETWEEN 1 AND N + 1;",
+            "SELECT COALESCE(Mix, 0) AS x, MAX(Mix) AS y FROM {S}M GROUP BY Mix;",
+            "SELECT COUNT(Mix) AS n FROM {S}M;",
+            "SELECT N + 1 AS x, Mix FROM {S}M;",
+            "UPDATE {S}M SET Mix = NULL WHERE Mix = 1;",
+        ] {
+            let (a, b) = both(q);
+            shown_equal(ms, pg, &a, &b);
+        }
+    }
+    let (a, b) = both("SELECT Mix / 2 AS x, Mix % 10 AS y FROM {S}M;");
+    shown_equal("int", "bigint", &a, &b);
+    for q in [
+        "SELECT Mix + 1 AS x FROM {S}M;",
+        "SELECT Mix * N AS x FROM {S}M;",
+    ] {
+        let (a, b) = both(q);
+        shown_equal("tinyint", "smallint", &a, &b);
+        shown_equal("smallint", "integer", &a, &b);
+    }
+}
+
+/// PostgreSQL computes with `numeric` and strings alike whatever precision
+/// or length the column declares.
+#[test]
+fn a_longer_string_or_a_larger_numeric_computes_alike() {
+    let _ci = ci_collation_scope(true);
+    shown_equal(
+        "decimal(10, 2)",
+        "numeric(12, 2)",
+        "SELECT Mix + 1 AS x FROM dbo.M;",
+        "SELECT Mix + 1 AS x FROM M;",
+    );
+    shown_equal(
+        "varchar(5)",
+        "varchar(10)",
+        "SELECT Mix + 'abcdefgh' AS x FROM dbo.M;",
+        "SELECT Mix || 'abcdefgh' AS x FROM M;",
+    );
+}
+
+/// Whether a statement over matching types is shown equal is not this
+/// check's business; it only must not name the column types.
+#[track_caller]
+fn shown_same_as_before(ms: &str, pg: &str, a: &str, b: &str) {
+    let r = run(ms, pg, a, b);
+    let said: Vec<String> = r
+        .findings
+        .iter()
+        .map(|f| f.witness.clone())
+        .chain(r.unknown_reasons.iter().cloned())
+        .collect();
+    assert!(
+        !said.iter().any(|s| s.contains("computes with it")),
+        "{ms}/{pg}: {said:?}\n  {a}\n  {b}"
+    );
+}
+
+/// Routines that differ only in the declared type of parameter 1 (an input,
+/// an OUTPUT parameter) or of the return value of a scalar function.
+fn signatures(ms: &str, pg: &str) -> [(String, String); 3] {
+    let proc = |out: &str| {
+        format!("CREATE PROCEDURE dbo.p @p {ms} {out}\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DELETE FROM dbo.M WHERE Id = 1;\nEND\n")
+    };
+    let pg_proc = |out: &str| {
+        format!("CREATE PROCEDURE p({out} p_p {pg}) LANGUAGE plpgsql AS $$\nBEGIN\n  DELETE FROM M WHERE Id = 1;\nEND;\n$$;\n")
+    };
+    [
+        (proc(""), pg_proc("")),
+        (proc("OUTPUT"), pg_proc("INOUT")),
+        (
+            format!("CREATE FUNCTION dbo.f (@d int) RETURNS {ms} AS\nBEGIN\n  RETURN NULL;\nEND\n"),
+            format!("CREATE FUNCTION f(p_d int) RETURNS {pg} LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN NULL;\nEND;\n$$;\n"),
+        ),
+    ]
+}
+
+/// Issue #535 item 9: parameters and return values were compared by type
+/// family only. A date or time pair the table rule calls a difference is not
+/// shown equivalent, in a conversion check too: ASM-DATETIME-TICK leaves
+/// parameters out, and ASM-ARGUMENT-LENGTHS says nothing about ticks or
+/// offsets.
+#[test]
+fn date_and_time_parameters_and_returns_are_judged_by_their_declared_types() {
+    for ci in [true, false] {
+        let _ci = ci_collation_scope(ci);
+        for (ms, pg) in [
+            ("datetime", "timestamp(3)"),
+            ("datetime", "timestamp"),
+            ("smalldatetime", "timestamp(0)"),
+            ("datetimeoffset", "timestamptz"),
+            // The same family and digits, and the offset is still lost.
+            ("datetimeoffset(6)", "timestamptz(6)"),
+            ("datetime2(7)", "timestamp(3)"),
+            ("datetime2(3)", "timestamp(6)"),
+            ("datetime2(6)", "timestamp(3)"),
+            ("time(3)", "time(0)"),
+        ] {
+            for (a, b) in signatures(ms, pg) {
+                let r = run("int", "integer", &a, &b);
+                assert!(!equal(&r), "{ci} {ms}/{pg}: equal\n{a}");
+                assert!(
+                    r.unknown_reasons
+                        .iter()
+                        .any(|s| s.contains("types that keep values differently")),
+                    "{ms}/{pg}: {:?}",
+                    r.unknown_reasons
+                );
+            }
+        }
+        // What the table rule accepts, and the sizes ASM-ARGUMENT-LENGTHS
+        // and ASM-RETURN-LENGTHS cover, are as before.
+        for (ms, pg) in [
+            ("datetime2(3)", "timestamp(3)"),
+            ("datetime2(6)", "timestamp"),
+            ("date", "date"),
+            ("int", "integer"),
+            ("int", "bigint"),
+            ("bit", "boolean"),
+            ("uniqueidentifier", "uuid"),
+            ("nvarchar(10)", "varchar(20)"),
+            ("varbinary(8)", "bytea"),
+            ("decimal(10, 4)", "numeric(10, 2)"),
+        ] {
+            for (a, b) in signatures(ms, pg) {
+                shown_equal("int", "integer", &a, &b);
+            }
+        }
+    }
+}
+
+/// The same pairs for a local variable, which `script::local_pair` already
+/// judged by the declared types (issue #535 item 9).
+#[test]
+fn date_and_time_variables_are_judged_by_their_declared_types() {
+    let _ci = ci_collation_scope(true);
+    for (ms, pg) in [
+        ("datetime", "timestamp(3)"),
+        ("smalldatetime", "timestamp(0)"),
+        ("datetimeoffset", "timestamptz"),
+    ] {
+        let a = format!("CREATE PROCEDURE dbo.p\nAS\nBEGIN\n  SET NOCOUNT ON;\n  DECLARE @v {ms};\n  SET @v = GETDATE();\n  UPDATE dbo.M SET N = 1 WHERE @v IS NULL;\nEND\n");
+        let b = format!("CREATE PROCEDURE p() LANGUAGE plpgsql AS $$\nDECLARE v {pg};\nBEGIN\n  v := statement_timestamp();\n  UPDATE M SET N = 1 WHERE v IS NULL;\nEND;\n$$;\n");
+        let r = run("int", "integer", &a, &b);
+        assert!(!equal(&r), "{ms}/{pg}");
+        assert!(
+            r.unknown_reasons
+                .iter()
+                .any(|s| s.contains("declared types store values differently")),
+            "{ms}/{pg}: {:?}",
+            r.unknown_reasons
+        );
+    }
+}
