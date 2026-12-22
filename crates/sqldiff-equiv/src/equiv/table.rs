@@ -292,8 +292,13 @@ pub(super) const TSQL_INDEX_STORAGE: &[&str] = &[
     "SORT_IN_TEMPDB",
 ];
 
+/// In a `storage_options` list: `ONLINE = OFF` is accepted, `ONLINE = ON` is
+/// not. It is no option name, so it matches no option by itself.
+const ONLINE_OFF: &str = "ONLINE = OFF";
+
 /// `WITH ( name = value, ... )` at `i` whose names are all `allowed`
-/// (`IGNORE_DUP_KEY = OFF` too, the default): the index after it.
+/// (`IGNORE_DUP_KEY = OFF` too, the default; `ONLINE = OFF` too, the default,
+/// when `allowed` holds [`ONLINE_OFF`]): the index after it.
 pub(super) fn storage_options(
     ts: &[Tok],
     i: usize,
@@ -310,6 +315,10 @@ pub(super) fn storage_options(
             [n, eq, ..] if eq.kind == K::Op && eq.text == "=" => {
                 allowed.iter().any(|a| n.up == *a)
                     || (n.up == "IGNORE_DUP_KEY" && opt.len() == 3 && opt[2].up == "OFF")
+                    || (n.up == "ONLINE"
+                        && allowed.contains(&ONLINE_OFF)
+                        && opt.len() == 3
+                        && opt[2].up == "OFF")
             }
             _ => false,
         };
@@ -572,13 +581,15 @@ fn clustering(ts: &[Tok], i: usize, d: Dialect, storage: &mut Vec<String>) -> us
 fn key_tail(ts: &[Tok], mut i: usize, d: Dialect, t: &mut Table) -> R<usize> {
     loop {
         match (d, ts.get(i).map(|t| t.up.as_str())) {
-            // `ONLINE` says whether the table stays usable while the key's
-            // index is built over its rows: only `ALTER TABLE … ADD` takes
-            // it, and it changes nothing the key enforces (as for `CREATE
-            // INDEX`, `ddl.rs`).
+            // `ONLINE = OFF` is the default way a key's index is built over
+            // the table's rows; only `ALTER TABLE … ADD` takes the option.
+            // `ONLINE = ON` is refused: SQL Server fails the whole statement
+            // where it cannot build online (Msg 1758 when the same ALTER
+            // adds a second key, Msg 2725 for a clustered key over a `text`
+            // column), and PostgreSQL's ALTER succeeds.
             (Dialect::Tsql, Some("WITH")) if t.added => {
                 let mut allowed = TSQL_INDEX_STORAGE.to_vec();
-                allowed.push("ONLINE");
+                allowed.push(ONLINE_OFF);
                 i = storage_options(ts, i, &allowed, &mut t.storage)?
             }
             (Dialect::Tsql, Some("WITH")) => {
