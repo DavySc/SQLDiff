@@ -42,6 +42,7 @@ pub const FULL_TEXT: Feature = f("full-text", "full-text search");
 pub const COLUMNSTORE: Feature = f("columnstore", "columnstore index");
 pub const PARTITIONING: Feature = f("partition-scheme", "partition function or scheme");
 pub const XML_SCHEMA: Feature = f("xml-schema-collection", "XML schema collection");
+pub const XML_INDEX: Feature = f("xml-index", "XML index");
 pub const HIERARCHYID: Feature = f("hierarchyid", "hierarchyid type");
 pub const HASH_FUNCTIONS: Feature = f("sql-server-hash", "CHECKSUM and BINARY_CHECKSUM");
 pub const ALWAYS_ENCRYPTED: Feature = f("always-encrypted", "Always Encrypted keys");
@@ -53,7 +54,7 @@ pub const DATABASE_LEVEL: Feature = f(
 );
 
 /// Every feature the converter can name, in report order.
-pub const ALL: [Feature; 14] = [
+pub const ALL: [Feature; 15] = [
     IN_MEMORY_OLTP,
     SECURITY_POLICY,
     SERVER_AUDIT,
@@ -62,6 +63,7 @@ pub const ALL: [Feature; 14] = [
     COLUMNSTORE,
     PARTITIONING,
     XML_SCHEMA,
+    XML_INDEX,
     HIERARCHYID,
     HASH_FUNCTIONS,
     ALWAYS_ENCRYPTED,
@@ -102,6 +104,7 @@ pub fn of_ddl(words: &[&str]) -> Option<Feature> {
         ("EXTERNAL", _) => POLYBASE,
         ("FULLTEXT", _) => FULL_TEXT,
         ("XML", "SCHEMA") => XML_SCHEMA,
+        ("PRIMARY" | "SELECTIVE", "XML") | ("XML", "INDEX") => XML_INDEX,
         ("PARTITION", "FUNCTION" | "SCHEME") => PARTITIONING,
         ("COLUMN", "MASTER" | "ENCRYPTION") => ALWAYS_ENCRYPTED,
         ("DATABASE", _) => DATABASE_LEVEL,

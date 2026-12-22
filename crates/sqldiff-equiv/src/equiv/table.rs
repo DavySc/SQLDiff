@@ -990,6 +990,9 @@ fn column(ts: &[Tok], d: Dialect, t: &mut Table) -> R<()> {
                 t.storage.push(format!("ROWGUIDCOL on {}", name.text));
                 i += 1;
             }
+            // The database's default collation, which a column without the
+            // clause has too. Any other name is a collation of its own.
+            "COLLATE" if d == Dialect::Tsql && word(ts.get(i + 1), "DATABASE_DEFAULT") => i += 2,
             "COLLATE" => return Err(what("a column collation")),
             _ => return Err(what(&format!("`{}`", text(&ts[i..])))),
         }
