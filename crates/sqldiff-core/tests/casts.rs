@@ -746,6 +746,93 @@ fn double_to_single() {
     check(&cases, Dialect::Postgres);
 }
 
+/// Issue #526: a CASE takes its type from its ELSE too. With every THEN a
+/// NULL, a float or decimal ELSE stored in an integer is truncated by SQL
+/// Server and rounded by PostgreSQL (Q = 2, F = 1.5 stores 1 and 2), not a
+/// value of unknown type under ASM-UNTYPED-STORE.
+#[test]
+fn a_case_has_the_type_of_its_else() {
+    let witness = Diff("equiv.cast-rounding");
+    let updates = [
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE F END", witness),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE D END", witness),
+        (
+            "Q = CASE Q WHEN 1 THEN NULL WHEN 2 THEN NULL ELSE F END",
+            witness,
+        ),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE B END", Eq),
+        ("Q = CASE WHEN Q = 1 THEN NULL ELSE FLOOR(F) END", Eq),
+        ("Q = CASE WHEN Q = 1 THEN F ELSE NULL END", witness),
+    ];
+    let owned: Vec<_> = updates.iter().map(|(s, w)| (update(s), *w)).collect();
+    let mut cases: Vec<_> = owned
+        .iter()
+        .map(|((a, b), w)| (a.as_str(), b.as_str(), *w))
+        .collect();
+    cases.push((
+        "!UPDATE dbo.M SET Q = IIF(Q = 1, NULL, F) WHERE Id = 1;",
+        "!UPDATE M SET Q = CASE WHEN Q = 1 THEN NULL ELSE F END WHERE Id = 1;",
+        witness,
+    ));
+    check(&cases, Dialect::Postgres);
+    // A THEN of unknown type that is not NULL may be of any type (a
+    // datetime read as text is 'May  6 2022  7:08AM' in SQL Server): the
+    // CASE does not take its ELSE's type, and the store names
+    // ASM-UNTYPED-STORE, as before #526.
+    for set in [
+        "S = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE '20220101' END",
+        "S = CASE WHEN Q = 1 THEN NULL WHEN Q = 2 THEN (SELECT x FROM Nope) ELSE S END",
+        "T = CASE WHEN Q = 1 THEN (SELECT x FROM Nope) ELSE T END",
+    ] {
+        let (a, b) = update(set);
+        let r = run(&a, &b, Dialect::Postgres, true);
+        assert!(
+            r.assumptions.iter().any(|x| x.id == "ASM-UNTYPED-STORE"),
+            "{set}: {:?} {:?}",
+            r.verdict(),
+            r.assumptions
+        );
+    }
+    // A COALESCE or CASE with a typed result keeps that type beside a value
+    // of unknown type, so what reads it still sees a datetime or a
+    // uniqueidentifier: a datetime as text is 'May  6 2022  7:08AM' in SQL
+    // Server and '2022-05-06 07:08:09' in PostgreSQL, and the two order a
+    // uniqueidentifier differently. Neither pair may be equal.
+    for (a, b) in [
+        (
+            "!CREATE PROCEDURE dbo.c @t datetime, @s varchar(30) OUTPUT AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; SET @s = CAST(COALESCE((SELECT b FROM dbo.X WHERE id = 1), @t) AS varchar(30)); END;",
+            "!CREATE PROCEDURE c(t timestamp(3), INOUT s varchar(30)) LANGUAGE plpgsql AS $$ BEGIN s := CAST(COALESCE((SELECT b FROM X WHERE id = 1), t) AS varchar(30)); END $$;",
+        ),
+        (
+            "!CREATE PROCEDURE dbo.d @u uniqueidentifier AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; UPDATE dbo.Y SET v = 1 WHERE COALESCE(b, @u) < c; END;",
+            "!CREATE PROCEDURE d(u uuid) LANGUAGE plpgsql AS $$ BEGIN UPDATE Y SET v = 1 WHERE COALESCE(b, u) < c; END $$;",
+        ),
+        (
+            "!CREATE PROCEDURE dbo.e @u uniqueidentifier, @n int AS BEGIN SET NOCOUNT ON; SET XACT_ABORT ON; UPDATE dbo.Y SET v = 1 WHERE CASE WHEN @n = 1 THEN @u ELSE b END < c; END;",
+            "!CREATE PROCEDURE e(u uuid, n integer) LANGUAGE plpgsql AS $$ BEGIN UPDATE Y SET v = 1 WHERE CASE WHEN n = 1 THEN u ELSE b END < c; END $$;",
+        ),
+    ] {
+        let r = run(a, b, Dialect::Postgres, false);
+        assert!(
+            !matches!(
+                r.verdict(),
+                Verdict::Equal | Verdict::EqualUnderAssumptions
+            ),
+            "{a}: {:?} {:?}",
+            r.verdict(),
+            r.assumptions
+        );
+    }
+    // All results typed (a NULL aside): no such assumption.
+    let (a, b) = update("S = CASE WHEN Q = 1 THEN NULL ELSE S END");
+    let r = run(&a, &b, Dialect::Postgres, true);
+    assert!(
+        r.assumptions.iter().all(|x| x.id != "ASM-UNTYPED-STORE"),
+        "{:?}",
+        r.assumptions
+    );
+}
+
 /// A value whose type is not known may be a double: going to a single it is
 /// not equal under ASM-UNTYPED-CAST. Within T-SQL the same text stays equal.
 #[test]
