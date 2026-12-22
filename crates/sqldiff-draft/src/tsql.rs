@@ -8931,12 +8931,24 @@ impl<'a> Cx<'a> {
                 ("@@SERVERNAME", false) => "@@SERVERNAME is the SQL Server instance name; PostgreSQL has no instance name (cluster_name and inet_server_addr() are other things)",
                 ("@@SPID", false) => "@@SPID: pg_backend_pid() is a process id, not a session id that SQL Server tables hold",
                 ("@@VERSION", false) => "@@VERSION: version() returns PostgreSQL's own text; code that parses SQL Server's version string must be rewritten",
+                ("@@SERVICENAME", false) => "@@SERVICENAME is the SQL Server service (instance) name; PostgreSQL has no counterpart",
                 (_, false) => "T-SQL global variable with no PostgreSQL equivalent",
                 (_, true) => "T-SQL global variable with no Db2 for i equivalent",
             };
             let rule = format!("tsql.{}", up.trim_start_matches('@').to_ascii_lowercase());
             self.step_ts(&rule, at);
-            self.note(Status::NotConverted, &rule, reason);
+            // The instance's own name and version string are SQL Server's
+            // metadata: no rule can make their PostgreSQL output equal.
+            if !self.db2() && matches!(up.as_str(), "@@SERVERNAME" | "@@VERSION" | "@@SERVICENAME")
+            {
+                let reason = sqldiff_units::impossible::reason(
+                    sqldiff_units::impossible::INSTANCE_METADATA,
+                    reason,
+                );
+                self.note(Status::NotConverted, &rule, &reason);
+            } else {
+                self.note(Status::NotConverted, &rule, reason);
+            }
             return v.to_string();
         }
         if let Some(name) = self.declared(v) {

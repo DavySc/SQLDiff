@@ -156,3 +156,54 @@ fn xml_and_columnstore_indexes_are_marked() {
     assert_eq!(c.counts.impossible, 0);
     assert_eq!(c.counts.not_converted, 0, "{}", c.output);
 }
+
+/// The instance's name, version string and service name: SQL Server's own
+/// metadata. Other globals only lack a rule.
+#[test]
+fn instance_globals_are_marked() {
+    for (global, why) in [
+        ("@@SERVERNAME", "PostgreSQL has no instance name"),
+        ("@@VERSION", "version() returns PostgreSQL's own text"),
+        (
+            "@@SERVICENAME",
+            "@@SERVICENAME is the SQL Server service (instance) name; PostgreSQL has no counterpart",
+        ),
+    ] {
+        let src = format!("SELECT {global};\n");
+        marked(&src, impossible::INSTANCE_METADATA);
+        let c = pg(&src);
+        assert!(
+            c.units.iter().flat_map(|u| &u.notes).any(|n| {
+                n.text
+                    .starts_with("impossible to convert automatically [instance-metadata]")
+                    && n.text.contains(why)
+            }),
+            "{global}: {:?}",
+            c.units.iter().map(|u| &u.notes).collect::<Vec<_>>()
+        );
+        // Db2 for i: as before, not marked.
+        let c = convert(&src, Dialect::Tsql, Dialect::Db2i).unwrap();
+        assert_eq!(c.counts.impossible, 0, "{global}");
+        assert!(
+            c.units
+                .iter()
+                .flat_map(|u| &u.notes)
+                .any(|n| n.text == "T-SQL global variable with no Db2 for i equivalent"),
+            "{global}"
+        );
+    }
+    for global in [
+        "@@SPID",
+        "@@ERROR",
+        "@@ROWCOUNT",
+        "@@TRANCOUNT",
+        "@@IDENTITY",
+        "@@FETCH_STATUS",
+        "@@PROCID",
+        "@@LANGUAGE",
+    ] {
+        let c = pg(&format!("SELECT {global};\n"));
+        assert_eq!(c.counts.impossible, 0, "{global}: {}", c.output);
+        assert_eq!(c.counts.not_converted, 1, "{global}: {}", c.output);
+    }
+}
