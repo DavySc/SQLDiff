@@ -1208,8 +1208,9 @@ impl<'a> Canon<'a> {
     /// values is returned as the reason the statement is not shown
     /// equivalent, whatever its term says (a `datetime` column read as a
     /// `date` one has the same term). A column only one catalog types is
-    /// left as it is. Only T-SQL against PostgreSQL. Clears the columns
-    /// recorded.
+    /// left as it is. A pair equal under ASM-FRACTIONAL-SECONDS (7 digits
+    /// against 6) records it. Only T-SQL against PostgreSQL. Clears the
+    /// columns recorded.
     pub fn column_pairs(&mut self, term: &Term) -> Option<String> {
         let cols = std::cell::RefCell::new(std::mem::take(self.touched.get_mut()));
         let peer = self.peer?;
@@ -1281,10 +1282,24 @@ impl<'a> Canon<'a> {
                 super::table::catalog_type(t, Dialect::Tsql),
                 super::table::catalog_type(p, Dialect::Postgres),
             ) {
-                (Some(t), Some(p)) => match super::table::column_types(&t, &p).diff {
-                    Some(d) => d.replace("{T}", "SQL Server").replace("{P}", "PostgreSQL"),
-                    None => continue,
-                },
+                (Some(t), Some(p)) => {
+                    let pair = super::table::column_types(&t, &p);
+                    match pair.diff {
+                        Some(d) => d.replace("{T}", "SQL Server").replace("{P}", "PostgreSQL"),
+                        None => {
+                            // The 7th fraction digit the PostgreSQL column
+                            // cannot hold: a statement on the column rests
+                            // on it, whatever it computes (DATEDIFF, a
+                            // copy, a filter). Recorded here, at the column,
+                            // so that no function has to remember it.
+                            let seventh = super::table::asm::FRACTIONAL_SECONDS;
+                            if pair.asms.contains(&seventh) {
+                                self.assume(seventh);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 _ => "these column types are not compared".into(),
             };
             let text = |t: &Type| {

@@ -232,7 +232,12 @@ fn datediff_of_an_hour_or_less() {
         ("DATEDIFF(n, Dt, T)", &mi("Dt", "T"), Eq(&[])),
         ("DATEDIFF(second, Dt, T0)", &s("Dt", "T0"), Eq(&[])),
         ("DATEDIFF(second, Dt, Sd)", &s("Dt", "Sd"), NotEq),
-        ("DATEDIFF(ss, T7, T)", &s("T7", "T"), Eq(&[])),
+        // The 7th digit of `T7` is assumed away (#529).
+        (
+            "DATEDIFF(ss, T7, T)",
+            &s("T7", "T"),
+            Eq(&["ASM-FRACTIONAL-SECONDS"]),
+        ),
         ("DATEDIFF(millisecond, T, T6)", &ms("T", "T6"), Eq(&[])),
         ("DATEDIFF(ms, Day, T0)", &ms("Day", "T0"), Eq(&[])),
         ("DATEDIFF(ms, Day, Sd)", &ms("Day", "Sd"), NotEq),
