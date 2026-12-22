@@ -1,7 +1,7 @@
 {
  "clean_units": {
   "aw-dw-db2i": 20,
-  "aw-dw-postgres": 153,
+  "aw-dw-postgres": 154,
   "aw-oltp-db2i": 278,
   "aw-oltp-postgres": 879,
   "ola-db2i": 83,
@@ -9,9 +9,9 @@
   "sakila-db2i": 20,
   "sakila-postgres": 60,
   "wwi-dw-db2i": 120,
-  "wwi-dw-postgres": 632,
+  "wwi-dw-postgres": 639,
   "wwi-oltp-db2i": 800,
-  "wwi-oltp-postgres": 5178,
+  "wwi-oltp-postgres": 5189,
   "wwi-samples-db2i": 30,
   "wwi-samples-postgres": 75
  },
@@ -19,5 +19,5 @@
   "db2i": 85,
   "postgres": 135
  },
- "note": "Measured on main 726c85b9 plus the W3 pull request (2026-12-21): datetime columns equal to timestamp(3) under ASM-DATETIME-TICK (+20 aw-dw-postgres, +26 aw-oltp-postgres, +13 sakila-postgres). The other rises were already on main (the baseline was last raised at c1a051f). 2026-12-22 (W4): ola-postgres 1348 -> 1593: DATEDIFF(second, \u2026) now converts, and the IF it sits in at DatabaseBackup.sql line 3354 no longer hides the 683 statements of its body (245 of them clean; total units 3,133 -> 3,815). W0 hygiene (2026-12-22): wwi-samples-postgres 82 -> 75, a soundness fix (#510): a script's statement_timestamp() is the client message's start, not the statement's, so 7 units that assign SYSDATETIME() in a batch are not proven. W2 (2026-12-22): wwi-oltp-postgres 5167 -> 5178 and wwi-dw-postgres 631 -> 632: a double times an integer and whole floats into an integer (#521, +8 and +1, not raised when it merged), and a string literal compared with a date/time variable (+3)."
+ "note": "Measured on main 726c85b9 plus the W3 pull request (2026-12-21): datetime columns equal to timestamp(3) under ASM-DATETIME-TICK (+20 aw-dw-postgres, +26 aw-oltp-postgres, +13 sakila-postgres). The other rises were already on main (the baseline was last raised at c1a051f). 2026-12-22 (W4): ola-postgres 1348 -> 1593: DATEDIFF(second, \u2026) now converts, and the IF it sits in at DatabaseBackup.sql line 3354 no longer hides the 683 statements of its body (245 of them clean; total units 3,133 -> 3,815). W0 hygiene (2026-12-22): wwi-samples-postgres 82 -> 75, a soundness fix (#510): a script's statement_timestamp() is the client message's start, not the statement's, so 7 units that assign SYSDATETIME() in a batch are not proven. Plus the W1 pull request #520 (2026-12-22, measured on main bf3f2743): PostgreSQL 8,558 -> 8,577 clean units: indexes on a routine's own temporary table with quoted column names (wwi-oltp-postgres +7), [sys].[geography] columns (wwi-oltp-postgres +4, wwi-dw-postgres +2), partition schemes on tables read as storage (wwi-dw-postgres +5), TEXTIMAGE_ON dropped after ON (aw-dw-postgres +1). W2 (2026-12-22): wwi-oltp-postgres 5178 -> 5189 and wwi-dw-postgres 638 -> 639, measured on main 42495467 plus the second W2 pull request: a double times an integer and whole floats into an integer (#521, +8 and +1, merged without its raise), and a string literal compared with a date/time variable (+3)."
 }

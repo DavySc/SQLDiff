@@ -2505,6 +2505,52 @@ fn table_vars(
     }
 }
 
+/// T-SQL: why a unique index or an added primary or unique key is not
+/// compared, when a `CREATE TABLE` of its table anywhere in the file names a
+/// partition scheme (`table::partition_columns`) whose column the key does
+/// not hold: the index is built on the table's scheme by default, and SQL
+/// Server refuses a unique index whose key lacks the partitioning column
+/// (Msg 1908). One placed on a filegroup of its own is exempt, which this
+/// does not use. A table of another file is not seen here: the catalog does
+/// not record partitioning.
+fn partitioned_without(side: &Analyzed, dd: &ddl::Ddl) -> Option<String> {
+    let d = side.dialect();
+    if d != Dialect::Tsql {
+        return None;
+    }
+    let (table, cols): (&[table::Name], Vec<&table::Name>) = match dd {
+        ddl::Ddl::Index(ix) if ix.unique => (&ix.table, ix.keys.iter().map(|k| &k.name).collect()),
+        ddl::Ddl::Constraint(c) => match &c.added {
+            ddl::Added::Key(k) => (&c.table, k.cols.iter().collect()),
+            ddl::Added::Fk(_) => return None,
+        },
+        _ => return None,
+    };
+    let want = ddl::object_key(table, d).ok()?;
+    for n in side.root.descendants() {
+        if n.kind() != sqldiff_syntax::SyntaxKind::STATEMENT {
+            continue;
+        }
+        let ts = ast::tokens(&n);
+        let Ok(c) = table::created_name(&ts) else {
+            continue;
+        };
+        if ddl::object_key(&c, d).ok().as_ref() != Some(&want) {
+            continue;
+        }
+        if let Some(p) = table::partition_columns(&ts)
+            .iter()
+            .find(|p| !cols.iter().any(|k| k.text == p.text))
+        {
+            return Some(format!(
+                "the file creates its table on a partition scheme, and the key does not hold the partitioning column {}: SQL Server refuses such a unique index",
+                p.text
+            ));
+        }
+    }
+    None
+}
+
 /// Whether a T-SQL file gives the column of `sd` a default (or makes it an
 /// identity) before `at`: in the CREATE TABLE of its table or an earlier
 /// `ADD DEFAULT … FOR` it. `None` when that CREATE TABLE is not read.
@@ -3516,6 +3562,16 @@ fn ddl_stmts(
             unknown(out, why.into());
             continue;
         }
+        // A unique index or key on a table the file partitions is placed on
+        // the table's scheme unless it says otherwise, and SQL Server then
+        // wants the partitioning column in its key.
+        let unaligned = [(a, dx), (b, dy)]
+            .into_iter()
+            .find_map(|(side, dd)| partitioned_without(side, dd));
+        if let Some(why) = unaligned {
+            unknown(out, why);
+            continue;
+        }
         // A TRUNCATE (or a routine's index or constraint) inside a branch,
         // loop or handler is placed by count only; and a row count read
         // after it may count it.
@@ -3552,21 +3608,54 @@ fn ddl_stmts(
             if d != sqldiff_syntax::Dialect::Postgres {
                 return Ok(());
             }
-            let file_table = match dd {
-                ddl::Ddl::Index(ix) => {
-                    let want = ddl::stored_key(&ix.table, d).ok();
-                    u.tables.iter().find(|(n, _)| {
-                        table::parse(&ast::tokens(n), d)
-                            .ok()
-                            .and_then(|t| ddl::stored_key(&t.name, d).ok())
-                            == want
+            let ddl::Ddl::Index(ix) = dd else {
+                return ddl::case_check(dd, s);
+            };
+            let want = ddl::stored_key(&ix.table, d).ok();
+            let file_table = u.tables.iter().find(|(n, _)| {
+                table::parse(&ast::tokens(n), d)
+                    .ok()
+                    .and_then(|t| ddl::stored_key(&t.name, d).ok())
+                    == want
+            });
+            let on_temp = || {
+                // A routine's index on a temporary table it created
+                // (`lower::temp_index`: an unquoted one-part name, which PostgreSQL
+                // finds in `pg_temp` first): the names the index may use are
+                // those of its one `CREATE TEMP TABLE name (…)`, read as a plain
+                // table's. A name the unit creates twice has no one column list,
+                // so nothing is added and a quoted name stays not compared.
+                let temp = |p: &(Option<String>, String)| {
+                    matches!(p.0.as_deref(), None | Some("pg_temp")).then(|| p.1.clone())
+                };
+                // The index reader above names such an index's table `#name`.
+                let want = match &want {
+                    Some((None, t)) => t.strip_prefix('#').map(str::to_string),
+                    _ => None,
+                };
+                let mut made = u.table_vars.iter().filter_map(|(n, _)| {
+                    let mut ts = ast::tokens(n);
+                    if !matches!(ts.get(1).map(|t| t.up.as_str()), Some("TEMP" | "TEMPORARY")) {
+                        return None;
+                    }
+                    ts.remove(1);
+                    let t = table::parse(&ts, d).ok()?;
+                    let name = temp(&ddl::stored_key(&t.name, d).ok()?);
+                    (want.is_some() && name == want).then(|| {
+                        ts.iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     })
+                });
+                match (made.next(), made.next()) {
+                    (Some(text), None) => ddl::case_check(dd, &s.with_ddl(&text, d)),
+                    _ => ddl::case_check(dd, s),
                 }
-                _ => None,
             };
             match file_table {
                 Some((n, _)) => ddl::case_check(dd, &s.with_ddl(&n.text().to_string(), d)),
-                None => ddl::case_check(dd, s),
+                None => on_temp(),
             }
         };
         if let Err(e) = case_check(a, ua, sa, dx).and_then(|_| case_check(b, ub, sb, dy)) {

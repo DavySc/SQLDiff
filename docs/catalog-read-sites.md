@@ -122,7 +122,7 @@ Counts of each kind of door in the non-test sources, comments left out. A change
 |---|---|---|
 | `sqldiff-draft/src/tsql/temporal.rs` | pass 1 | 1 |
 | `sqldiff-equiv/src/equiv/canon.rs` | check | 3 |
-| `sqldiff-equiv/src/equiv/mod.rs` | check | 9 |
+| `sqldiff-equiv/src/equiv/mod.rs` | check | 10 |
 | `sqldiff-equiv/src/equiv/schema.rs` | check | 1 |
 | `sqldiff-equiv/src/equiv/trigger.rs` | check | 2 |
 
