@@ -1884,7 +1884,12 @@ impl<'a> Canon<'a> {
                     None,
                 )
             }
-            Expr::Bin(op, l, r) => self.binary(op, l, r)?,
+            Expr::Bin(op, l, r) => {
+                if let Some(t) = self.pg_fraction_part(op, l, r)? {
+                    return Ok(t);
+                }
+                self.binary(op, l, r)?
+            }
             Expr::Unary(op, x) => {
                 let (t, ty) = self.expr(x)?;
                 if op == "NOT" {
@@ -2969,6 +2974,9 @@ impl<'a> Canon<'a> {
                 }
             }
             (Dialect::Tsql, "datepart") if argc == 2 && plain => {
+                if let Some(t) = self.tsql_fraction_part(&c.args[0], &c.args[1])? {
+                    return Ok(t);
+                }
                 let part = match &c.args[0] {
                     Expr::Name(p) if p.len() == 1 => tsql_datepart(&p[0]),
                     _ => None,
@@ -3841,6 +3849,93 @@ impl<'a> Canon<'a> {
                 }),
             )
         })
+    }
+
+    /// T-SQL `DATEPART(millisecond | microsecond, x)`, of an x whose value
+    /// the PostgreSQL side holds as it is: a `unit_diff_operand` free of
+    /// datetime's 1/300 s ticks (DATEPART reads them, .997 is 996 ms) that
+    /// is a datetime2 or smalldatetime. A date is an error on SQL Server.
+    /// DATEPART cuts a 7th fraction digit, PostgreSQL rounds it away
+    /// (ASM-FRACTIONAL-SECONDS). `None` for any other part or operand
+    /// (eval/builtins/2026-12-22-datepart-fraction).
+    fn tsql_fraction_part(&mut self, part: &Expr, x: &Expr) -> R<Option<(Term, Option<Ty>)>> {
+        let Expr::Name(p) = part else { return Ok(None) };
+        let unit = match p.as_slice() {
+            [p] => match lc(p).as_str() {
+                "millisecond" | "ms" => "millisecond",
+                "microsecond" | "mcs" => "microsecond",
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if !self.unit_diff_operand(x, true)? {
+            return Ok(None);
+        }
+        let seen = self.seen_tables.clone();
+        let (x, ty) = self.expr(x)?;
+        match ty {
+            Some(t) if t.fam == Fam::Timestamp => {
+                if t.len == Some(7) {
+                    self.assume(super::table::asm::FRACTIONAL_SECONDS);
+                }
+                Ok(Some(fraction_part(unit, x)))
+            }
+            _ => {
+                self.seen_tables = seen;
+                Ok(None)
+            }
+        }
+    }
+
+    /// PostgreSQL's form of `DATEPART(millisecond | microsecond, x)`, exactly
+    /// as the converter writes it:
+    /// `CAST(floor(EXTRACT(MILLISECONDS FROM x)) AS integer) % 1000` or
+    /// `CAST(EXTRACT(MICROSECONDS FROM x) AS integer) % 1000000`, x a
+    /// timestamp without time zone (a date has no such field). `None` for any
+    /// other expression.
+    fn pg_fraction_part(&mut self, op: &str, l: &Expr, r: &Expr) -> R<Option<(Term, Option<Ty>)>> {
+        if self.d != Dialect::Postgres || op != "%" {
+            return Ok(None);
+        }
+        let Expr::Cast(inner, ty) = l else {
+            return Ok(None);
+        };
+        let dst = Ty::from_type(ty, self.d, true);
+        if dst.fam != Fam::Int || dst.len != Some(32) || !ty.args.is_empty() {
+            return Ok(None);
+        }
+        let (unit, field, x) = match (r, inner.as_ref()) {
+            (Expr::Num(m), Expr::Call(c))
+                if m == "1000"
+                    && c.name.len() == 1
+                    && c.name[0].eq_ignore_ascii_case("floor")
+                    && c.args.len() == 1
+                    && !c.over
+                    && !c.distinct
+                    && !c.star
+                    && c.order.is_empty()
+                    && !c.within_group =>
+            {
+                match &c.args[0] {
+                    Expr::Extract(f, x) => ("millisecond", ("MILLISECONDS", f), x),
+                    _ => return Ok(None),
+                }
+            }
+            (Expr::Num(m), Expr::Extract(f, x)) if m == "1000000" => {
+                ("microsecond", ("MICROSECONDS", f), x)
+            }
+            _ => return Ok(None),
+        };
+        if !field.1.eq_ignore_ascii_case(field.0) {
+            return Ok(None);
+        }
+        let seen = self.seen_tables.clone();
+        let (x, xty) = self.expr(x)?;
+        if xty.is_some_and(|t| t.fam == Fam::Timestamp) {
+            return Ok(Some(fraction_part(unit, x)));
+        }
+        self.seen_tables = seen;
+        Ok(None)
     }
 
     /// Whether the type the engine gives `e` is T-SQL's own, down to the
@@ -8592,6 +8687,11 @@ fn unit_diff(unit: &str, x: Term, y: Term) -> (Term, Option<Ty>) {
             scale: None,
         }),
     )
+}
+
+/// `DATEPART(millisecond | microsecond, x)` of either side, as an int.
+fn fraction_part(unit: &str, x: Term) -> (Term, Option<Ty>) {
+    (n("datepart", vec![a(unit), x]), Some(INT32))
 }
 
 fn tsql_datepart(p: &str) -> Option<&'static str> {

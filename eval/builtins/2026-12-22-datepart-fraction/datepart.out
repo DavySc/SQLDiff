@@ -1,0 +1,45 @@
+millisecond of date: 3 values, 0 differ, 3 of them an error on both sides
+microsecond of date: 3 values, 0 differ, 3 of them an error on both sides
+millisecond of datetime: 313 values, 105 differ
+    2024-03-05 07:08:09.007: SQL Server 6, PostgreSQL 7
+    2024-03-05 07:08:09.997: SQL Server 996, PostgreSQL 997
+    1969-12-31 23:59:59.997: SQL Server 996, PostgreSQL 997
+    1900-01-01 00:00:00.007: SQL Server 6, PostgreSQL 7
+microsecond of datetime: 313 values, 208 differ
+    2024-03-05 07:08:09.003: SQL Server 3333, PostgreSQL 3000
+    2024-03-05 07:08:09.007: SQL Server 6666, PostgreSQL 7000
+    2024-03-05 07:08:09.997: SQL Server 996666, PostgreSQL 997000
+    2024-03-05 07:08:09.123: SQL Server 123333, PostgreSQL 123000
+millisecond of smalldatetime: 3 values, 0 differ
+microsecond of smalldatetime: 3 values, 0 differ
+millisecond of datetime2(0): 6 values, 0 differ
+microsecond of datetime2(0): 6 values, 0 differ
+millisecond of datetime2(3): 16 values, 0 differ
+microsecond of datetime2(3): 16 values, 0 differ
+millisecond of datetime2(6): 24 values, 0 differ
+microsecond of datetime2(6): 24 values, 0 differ
+millisecond of datetime2(7): 24 values, 0 differ
+microsecond of datetime2(7): 24 values, 0 differ
+millisecond of date, PostgreSQL CAST(x AS timestamp): 3 values, 3 differ
+    2024-03-05 00:00:00: SQL Server ERR, PostgreSQL 0
+    2000-01-01 00:00:00: SQL Server ERR, PostgreSQL 0
+    0001-01-01 00:00:00: SQL Server ERR, PostgreSQL 0
+microsecond of date, PostgreSQL CAST(x AS timestamp): 3 values, 3 differ
+    2024-03-05 00:00:00: SQL Server ERR, PostgreSQL 0
+    2000-01-01 00:00:00: SQL Server ERR, PostgreSQL 0
+    0001-01-01 00:00:00: SQL Server ERR, PostgreSQL 0
+millisecond of CAST(datetime AS datetime2): 313 values, 105 differ
+    2024-03-05 07:08:09.007: SQL Server 6, PostgreSQL 7
+    2024-03-05 07:08:09.997: SQL Server 996, PostgreSQL 997
+    1969-12-31 23:59:59.997: SQL Server 996, PostgreSQL 997
+    1900-01-01 00:00:00.007: SQL Server 6, PostgreSQL 7
+microsecond of CAST(datetime AS datetime2): 313 values, 208 differ
+    2024-03-05 07:08:09.003: SQL Server 3333, PostgreSQL 3000
+    2024-03-05 07:08:09.007: SQL Server 6666, PostgreSQL 7000
+    2024-03-05 07:08:09.997: SQL Server 996666, PostgreSQL 997000
+    2024-03-05 07:08:09.123: SQL Server 123333, PostgreSQL 123000
+millisecond of datetime2(7) with a 7th digit: 2 values, 1 differ
+    2024-03-05 07:08:09.9999999: SQL Server 999, PostgreSQL 0
+microsecond of datetime2(7) with a 7th digit: 2 values, 2 differ
+    2024-03-05 07:08:09.1234567: SQL Server 123456, PostgreSQL 123457
+    2024-03-05 07:08:09.9999999: SQL Server 999999, PostgreSQL 0
