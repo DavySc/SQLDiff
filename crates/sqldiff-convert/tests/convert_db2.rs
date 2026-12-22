@@ -297,6 +297,24 @@ fn date_functions() {
 }
 
 #[test]
+fn datediff_of_an_hour_or_less_stays_refused() {
+    let c = db2("CREATE TABLE t (a datetime2, b datetime2);\nGO\nSELECT DATEDIFF(hour, a, b), DATEDIFF(ms, a, b) FROM t;\n");
+    assert!(
+        c.output.contains("DATEDIFF(hour, a, b)") && !c.output.contains("date_trunc"),
+        "{}",
+        c.output
+    );
+    assert!(
+        c.units.iter().any(|u| u.status == Status::NotConverted
+            && u.notes
+                .iter()
+                .any(|n| n.text.contains("Db2 date subtraction"))),
+        "{}",
+        c.output
+    );
+}
+
+#[test]
 fn datediff_day_matches_the_corpus_conversion() {
     let src = std::fs::read_to_string(root("corpus/pairs/p12-days-between/tsql.sql")).unwrap();
     let c = db2(&src);
