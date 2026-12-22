@@ -1771,7 +1771,9 @@ pub fn column_types(t: &Ty, p: &Ty) -> TyCmp {
     types(t, p)
 }
 
-/// T-SQL type `t` against PostgreSQL type `p`.
+/// T-SQL type `t` against PostgreSQL type `p`. A fixed-length string (`char`,
+/// `nchar`) of another length is a difference, in either direction; a longer
+/// variable-length one is wider.
 pub fn types(t: &Ty, p: &Ty) -> TyCmp {
     let mut c = TyCmp::default();
     let diff = |c: &mut TyCmp, s: String| c.diff = Some(s);
@@ -1865,6 +1867,13 @@ pub fn types(t: &Ty, p: &Ty) -> TyCmp {
                 (Some(n), Some(m)) if m < n => diff(
                     &mut c,
                     format!("{{T}} stores a string of {n} characters in the column, {{P}} rejects it (length {m})"),
+                ),
+                // Fixed-length strings come back blank-padded to the
+                // declared length, so another length is another value, not
+                // room for longer ones (#544).
+                (Some(n), Some(m)) if *f1 && m > n => diff(
+                    &mut c,
+                    format!("{{T}} pads 'a' with blanks to the column's length of {n} characters, {{P}} to {m}"),
                 ),
                 (Some(n), Some(m)) if m > n => {
                     c.wider = Some(format!("strings longer than {n} characters"));
