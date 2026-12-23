@@ -1819,13 +1819,19 @@ fn same_stmt_in(
             None => Same::Yes(asms),
         };
     }
+    let mut excluded = None;
     for m in &c.mismatches {
         if let Some((class, rule, witness)) = compare::explain(m, na, nb) {
-            return Same::No(class, rule, witness);
+            match compare::excluded_witness(m, &tx, &ty) {
+                Some(why) => excluded = excluded.or(Some(why)),
+                None => return Same::No(class, rule, witness),
+            }
         }
     }
     let m = &c.mismatches[0];
-    Same::Unknown(compare::describe_unknown(m, na, nb).unwrap_or_else(|| compare::mismatch_text(m)))
+    Same::Unknown(excluded.unwrap_or_else(|| {
+        compare::describe_unknown(m, na, nb).unwrap_or_else(|| compare::mismatch_text(m))
+    }))
 }
 
 /// Constraint names are scoped differently: T-SQL keeps every constraint
@@ -6157,8 +6163,10 @@ fn compare_pair(
     }
     let mut explained = Vec::new();
     let mut unexplained = Vec::new();
+    let mut excluded = None;
     for m in &c.mismatches {
-        match compare::explain(m, &na, &nb) {
+        let filtered = compare::excluded_witness(m, &x.term, &y.term);
+        match compare::explain(m, &na, &nb).filter(|_| filtered.is_none()) {
             Some(e) => {
                 if !explained
                     .iter()
@@ -6169,6 +6177,7 @@ fn compare_pair(
             }
             None => unexplained.push(m),
         }
+        excluded = excluded.or(filtered);
     }
     if !explained.is_empty() {
         for s in &asms {
@@ -6216,8 +6225,9 @@ fn compare_pair(
         }
     }
     let m = unexplained[0];
-    let mut what =
-        compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m));
+    let mut what = excluded.unwrap_or_else(|| {
+        compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m))
+    });
     if let Some(why) = x.breaks.as_ref().or(y.breaks.as_ref()) {
         what = format!("{what}; {why}");
     }

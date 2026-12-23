@@ -849,3 +849,60 @@ fn unknown_to_single() {
     };
     assert_eq!(same("SELECT CAST(x AS real) FROM t;"), Verdict::Equal);
 }
+
+/// Issue #533 item 3: the underflow witness (1e-50) claims nothing where the
+/// statement may filter the value out before the conversion. A filter that
+/// is the conversion itself filters nothing: PostgreSQL fails on the value
+/// there. A filter on another column leaves the row possible.
+#[test]
+fn double_to_single_behind_a_filter() {
+    let witness = Diff("equiv.cast-rounding");
+    let cases = [
+        (
+            "!SELECT CAST(F AS real) FROM M WHERE F > 1;",
+            "!SELECT CAST(F AS real) FROM M WHERE F > 1;",
+            Unknown,
+        ),
+        (
+            "!SELECT CAST(F AS real) FROM M WHERE F BETWEEN 1 AND 2;",
+            "!SELECT CAST(F AS real) FROM M WHERE F BETWEEN 1 AND 2;",
+            Unknown,
+        ),
+        (
+            "!SELECT CAST(F AS real) FROM M WHERE CAST(F AS real) = 0 AND F > 1;",
+            "!SELECT CAST(F AS real) FROM M WHERE CAST(F AS real) = 0 AND F > 1;",
+            Unknown,
+        ),
+        (
+            "!SELECT CASE WHEN F > 1 THEN CAST(F AS real) ELSE 0 END FROM M;",
+            "!SELECT CASE WHEN F > 1 THEN CAST(F AS real) ELSE 0 END FROM M;",
+            Unknown,
+        ),
+        (
+            "!SELECT CAST(x AS real) FROM (SELECT F AS x FROM M WHERE F > 1) AS d;",
+            "!SELECT CAST(x AS real) FROM (SELECT F AS x FROM M WHERE F > 1) AS d;",
+            Unknown,
+        ),
+        (
+            "!UPDATE M SET R = F WHERE F > 1;",
+            "!UPDATE M SET R = F WHERE F > 1;",
+            Unknown,
+        ),
+        (
+            "!SELECT CAST(F AS real) FROM M;",
+            "!SELECT CAST(F AS real) FROM M;",
+            witness,
+        ),
+        (
+            "!SELECT CAST(F AS real) FROM M WHERE CAST(F AS real) = 0;",
+            "!SELECT CAST(F AS real) FROM M WHERE CAST(F AS real) = 0;",
+            witness,
+        ),
+        (
+            "!SELECT CAST(F AS real) FROM M WHERE Q = 1;",
+            "!SELECT CAST(F AS real) FROM M WHERE Q = 1;",
+            witness,
+        ),
+    ];
+    check(&cases, Dialect::Postgres);
+}
