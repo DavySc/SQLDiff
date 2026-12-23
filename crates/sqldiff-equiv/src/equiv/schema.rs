@@ -298,6 +298,10 @@ pub struct Column {
     pub collation: Option<String>,
 }
 
+/// A view's columns that are plain reads of one base table's columns: lower
+/// case view column, then (table, column).
+pub type ViewSources = std::collections::BTreeMap<String, (String, String)>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Table {
     /// Lower case; `None` for no schema or the default one (dbo, public).
@@ -353,6 +357,9 @@ pub struct Schema {
     /// Used only to tell that a column cannot be `char(n)`; nothing else
     /// about a view column (nullability, values) is relied on.
     view_families: std::sync::Arc<HashMap<String, HashMap<String, Fam>>>,
+    /// The same views as `view_families`: per column, the base table's
+    /// column it is a plain read of (`view_columns`).
+    view_sources: std::sync::Arc<HashMap<String, ViewSources>>,
     /// PostgreSQL: the stored spellings of every catalog name (schemas,
     /// tables and views, columns, keys, indexes, routines), by lower case.
     /// Two spellings under one key are names that differ only in letter case.
@@ -395,6 +402,7 @@ struct Ext {
     ambiguous: std::sync::Arc<std::collections::HashSet<String>>,
     star_views: std::sync::Arc<std::collections::HashSet<String>>,
     view_families: std::sync::Arc<HashMap<String, HashMap<String, Fam>>>,
+    view_sources: std::sync::Arc<HashMap<String, ViewSources>>,
     spellings: std::sync::Arc<HashMap<String, std::collections::BTreeSet<String>>>,
     /// The digest of each table of `tables` (same keys), worked out the first
     /// time a recorded answer needs it: a table does not change after the
@@ -625,6 +633,19 @@ impl Schema {
         ext
     }
 
+    /// The columns of the view `name` known to be plain reads of a base
+    /// table's column: a view that reads one table directly, while that
+    /// table still has each source column with the type the view copied
+    /// (`view_families` is built from the same columns). `None` for any
+    /// other name, and for a view name two schemas hold.
+    #[track_caller]
+    pub fn view_columns(&self, name: &str) -> Option<&ViewSources> {
+        let key = name.to_lowercase();
+        let key = key.rsplit('.').next().unwrap_or(&key);
+        self.ask_family(key);
+        self.view_sources.get(key)
+    }
+
     /// Records the `ViewFamily` answer for a lower-case unqualified name.
     #[allow(clippy::disallowed_methods)] // collected into a BTreeMap: ordered
     #[track_caller]
@@ -634,7 +655,10 @@ impl Schema {
             .view_families
             .get(key)
             .map(|m| m.iter().collect::<std::collections::BTreeMap<_, _>>());
-        self.rec(|| Query::ViewFamily(key.to_string()), &family);
+        self.rec(
+            || Query::ViewFamily(key.to_string()),
+            &(family, self.ext.view_sources.get(key)),
+        );
     }
 
     /// Records the `Spellings` answer for a lower-case name (PostgreSQL only).
@@ -1026,14 +1050,35 @@ impl Schema {
                     })
                     .is_some_and(|c| c.data_type == t.columns[col].data_type)
             };
-            let cols: HashMap<String, Fam> = t
+            let typed: Vec<(usize, &crate::catalog::Column)> = t
                 .columns
                 .iter()
                 .enumerate()
                 .filter(|(i, c)| c.data_type.is_known() && current(*i))
+                .collect();
+            let cols: HashMap<String, Fam> = typed
+                .iter()
                 .map(|(_, c)| (c.name.to_lowercase(), ty_of(&c.data_type, d).fam))
                 .collect();
+            let from: ViewSources = typed
+                .iter()
+                .filter_map(|(i, c)| {
+                    let source = t.source_columns.get(*i)?.as_ref()?;
+                    Some((
+                        c.name.to_lowercase(),
+                        (t.source_table.to_lowercase(), source.to_lowercase()),
+                    ))
+                })
+                .collect();
             // Two views of one name in different schemas: not trusted.
+            match std::sync::Arc::make_mut(&mut s.view_sources).entry(name.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.insert(ViewSources::new());
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(from);
+                }
+            }
             match std::sync::Arc::make_mut(&mut s.view_families).entry(name) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
                     e.insert(HashMap::new());
@@ -1109,6 +1154,7 @@ impl Schema {
             ambiguous: s.ambiguous.clone(),
             star_views: s.star_views.clone(),
             view_families: s.view_families.clone(),
+            view_sources: s.view_sources.clone(),
             spellings: s.spellings.clone(),
             pg: d == Dialect::Postgres,
         };

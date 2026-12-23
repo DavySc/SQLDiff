@@ -152,11 +152,13 @@ const REDUNDANT: &[&str] = &[
     "crates/sqldiff-core/src/engine.rs::diff_inner@a: (&aa, &bound_a, read_a.supplied()),",
     "crates/sqldiff-core/src/engine.rs::diff_inner@if read_a.supplied() || read_b.supplied() {",
     "crates/sqldiff-equiv/src/equiv/call.rs::callee@let found: Vec<&Routine> = match view.routines(&parts) {",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@.filter(|((t, _), (x, y))| y > x && self.schema.table(t).is_none())",
     "crates/sqldiff-equiv/src/equiv/canon.rs::conv_col@.table(Self::base_table(table))",
     "crates/sqldiff-equiv/src/equiv/canon.rs::leaves@let k = self.schema.table(Self::base_table(t)).and_then(|tab| {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::period_omitted@let Some(t) = self.schema.table(Self::base_table(table)) else {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::total_order@match self.schema.table(Self::base_table(&table)) {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::user_fn@let found: Vec<&crate::catalog::Routine> = match view.routines(&parts) {",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::view_column_ty@if self.peer.is_none() || self.schema.table(table).is_some() {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::written@.table(Self::base_table(table))",
     "crates/sqldiff-equiv/src/equiv/mod.rs::read@Some((n, _)) => ddl::case_check(dd, &s.with_ddl(&n.text().to_string(), d)),",
     "crates/sqldiff-equiv/src/equiv/mod.rs::trigger_drop@if cat_p.whole().triggers.iter().any(|d| {",
@@ -171,8 +173,12 @@ const DOMINATED: &[&str] = &[
     // touches. Its answer counts only where the two sides' terms are equal,
     // and then each side has touched those columns itself: `col_ty` (or
     // `written`) asked its own catalog for the same table, under its own
-    // side of the read set.
-    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@s.table(table).map_or_else(Vec::new, |t| {",
+    // side of the read set. For a name that is no table it asks for the
+    // view's columns (`view_reads`): the same edits change the `Table`
+    // answer the binder takes of the view, which holds the copied types.
+    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@s.table(table).map_or_else(",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::view_reads@let view = s.view_columns(name).into_iter().flatten();",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::view_reads@view.filter_map(|(c, (base, column))| Some((c, s.table(base)?.column(column)?)))",
     "crates/sqldiff-core/src/bind/query.rs::lookup_table_silent@_ => match self.input.view.table(parts) {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::visible_star@b.derived.is_none() && self.schema.is_star_view(&lc(Self::base_table(&b.table)))",
     "crates/sqldiff-equiv/src/equiv/call.rs::switches@let pt = match pv.table(&pparts) {",

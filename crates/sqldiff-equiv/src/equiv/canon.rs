@@ -922,6 +922,15 @@ fn cte_columns(
     Ok((terms, columns))
 }
 
+/// The columns of the view `name` that are plain reads of a base table's
+/// column, each with that column (`Schema::view_columns`). One place asks
+/// the catalog, for the lowering and for `column_pairs`.
+fn view_reads<'s>(s: &'s Schema, name: &str) -> Vec<(&'s String, &'s super::schema::Column)> {
+    let view = s.view_columns(name).into_iter().flatten();
+    view.filter_map(|(c, (base, column))| Some((c, s.table(base)?.column(column)?)))
+        .collect()
+}
+
 fn lc(s: &str) -> String {
     let (stored, quoted) = match s.strip_prefix('"') {
         Some(q) => (q.to_string(), true),
@@ -1399,6 +1408,18 @@ impl<'a> Canon<'a> {
         }
     }
 
+    /// The type of the base column the view column `table.col` reads
+    /// (`Schema::view_columns`).
+    fn view_column_ty(&self, table: &str, col: &str) -> Option<Ty> {
+        let table = Self::base_table(table);
+        if self.peer.is_none() || self.schema.table(table).is_some() {
+            return None;
+        }
+        let col = col.to_lowercase();
+        let reads = view_reads(self.schema, table);
+        reads.into_iter().find(|r| *r.0 == col).map(|r| r.1.ty)
+    }
+
     fn touch(&self, table: &str, col: &str) {
         if self.peer.is_some() {
             self.touched
@@ -1460,7 +1481,13 @@ impl<'a> Canon<'a> {
     }
 
     fn pair_column(&self, table: &str, col: &str) -> Option<(PairKind, Column)> {
-        let ty = self.col_ty(table, col).0?;
+        // A view's column lowers untyped: the type of the base column it
+        // reads is looked at here only, so that code on it can visibly
+        // break the assumption its pair rests on (`column_pairs`).
+        let ty = self
+            .col_ty(table, col)
+            .0
+            .or_else(|| self.view_column_ty(table, col))?;
         if ty.fam != Fam::Timestamp {
             return None;
         }
@@ -1678,13 +1705,23 @@ impl<'a> Canon<'a> {
         let mut seven_pairs: BTreeSet<Column> = BTreeSet::new();
         // One lookup for every read of either catalog, so that it is one
         // recorded site.
+        // A name that is no table may be a view: each column it reads plainly
+        // from a base table has that column's type.
         let known = |s: &Schema, table: &str| -> Vec<(String, Option<Type>)> {
-            s.table(table).map_or_else(Vec::new, |t| {
-                t.columns
-                    .iter()
-                    .map(|c| (c.name.clone(), c.decl.clone()))
-                    .collect()
-            })
+            s.table(table).map_or_else(
+                || {
+                    view_reads(s, table)
+                        .into_iter()
+                        .map(|(c, base)| (c.clone(), base.decl.clone()))
+                        .collect()
+                },
+                |t| {
+                    t.columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.decl.clone()))
+                        .collect()
+                },
+            )
         };
         let starred: Vec<String> = cols
             .iter()
@@ -1793,6 +1830,22 @@ impl<'a> Canon<'a> {
                 _ => "these column types are not compared".into(),
             };
             reasons.push(format!("{}: {why}", described()));
+        }
+        // An unqualified column of a join that may be a view's reads as
+        // `?.col`: computing on it is computing on any wider view column of
+        // that name.
+        let views: Vec<super::int_width::Column> = widths
+            .iter()
+            .filter(|((t, _), (x, y))| y > x && self.schema.table(t).is_none())
+            .map(|(c, _)| c.clone())
+            .collect();
+        for column in views {
+            let unknown = ("?".to_string(), column.1.clone());
+            if let (Some(w), Some(d)) = (widths.get(&column), typed.get(&column)) {
+                let (w, d) = (*w, d.clone());
+                widths.entry(unknown.clone()).or_insert(w);
+                typed.entry(unknown).or_insert(d);
+            }
         }
         if let Some((column, used)) = super::int_width::computed(term, &widths) {
             if let Some(described) = typed.get(&column) {
@@ -1965,6 +2018,12 @@ impl<'a> Canon<'a> {
                 let b = self.scopes.iter().flatten().next().unwrap().clone();
                 if b.derived.is_none() {
                     return Ok((n("col", vec![a(b.table), a(c.clone())]), None));
+                }
+            }
+            // It may be a view's column (`column_pairs`).
+            for b in self.scopes.iter().flatten() {
+                if b.derived.is_none() {
+                    self.touch(&b.table, c);
                 }
             }
             return Ok((n("col", vec![a("?"), a(c.clone())]), None));

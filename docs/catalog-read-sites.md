@@ -21,7 +21,7 @@ Inventory for the recorded-catalog-reads series (performance plan W4.3). It list
 | A1 | `sqldiff-equiv/src/equiv/schema.rs` | `pub fn hides_columns(` | `HiddenTables` per side, plus `SchemaTables` for each counterpart | Runs for every file (`list_stars_with`, `mirrored`). If this falls back to `WholeCatalog`, the series buys nothing. |
 | A2 | `sqldiff-equiv/src/equiv/edit.rs` | `fn typed_class(` | `ColumnNamed(name)` | Scans `schema.tables()` (deduplicated set) for a column of that name. |
 | A3 | `sqldiff-equiv/src/equiv/schema.rs` | `pub fn table_exact(` | `SchemaTables(lower name)` | `Schema::table`, `table_exact`, `with_ddl`, `with_images`: base and temporary tables by `to_lowercase` unqualified name, last one wins, `ambiguous` across schemas. Not `Ident::key`. |
-| A4 | `sqldiff-equiv/src/equiv/schema.rs` | `types_from_source && !t.star_outputs` | `ViewFamily(name)` | Views typed from a source: every non-view table of the source's name under `eq_ignore_ascii_case`, and their columns; two views of a name give an empty map. A flag digest would be too coarse. |
+| A4 | `sqldiff-equiv/src/equiv/schema.rs` | `types_from_source && !t.star_outputs` | `ViewFamily(name)` | Views typed from a source: every non-view table of the source's name under `eq_ignore_ascii_case`, and their columns; two views of a name give an empty map. The answer holds the same columns' base columns (`view_columns`). A flag digest would be too coarse. |
 | A5 | `sqldiff-equiv/src/equiv/schema.rs` | `if d == Dialect::Postgres {` | `Spellings(lower name)` | PostgreSQL spellings over schemas, routine schemas and names, table schemas and names, columns, keys and indexes: seven sources. |
 | A6 | `sqldiff-equiv/src/equiv/call.rs` | `fn exists(target: &Target, view: RecordingView` | `SchemaKnown(part)`, `Table(parts)`, `Routines(parts)`, and the scan at the end | Comment targets. The `tables.iter().any(..)` scan is `RecordingView::whole` (`WholeCatalog`) in PR 2a. |
 | C1 | `sqldiff-equiv/src/equiv/call.rs` | `fn switches(` | `Table(parts)` on both sides, and `WholeCatalog` for the target's triggers | Versioning declared on the table and its history table on the other side; the PostgreSQL triggers the statement switches must exist in the target catalog (`RecordingView::whole`, no narrow form yet). |
@@ -105,7 +105,7 @@ Counts of each kind of door in the non-test sources, comments left out. A change
 | `sqldiff-core/src/bind/query.rs` | check | 9 |
 | `sqldiff-draft/src/tsql.rs` | pass 1 | 2 |
 | `sqldiff-equiv/src/equiv/call.rs` | check | 6 |
-| `sqldiff-equiv/src/equiv/canon.rs` | check | 25 |
+| `sqldiff-equiv/src/equiv/canon.rs` | check | 28 |
 | `sqldiff-equiv/src/equiv/edit.rs` | check | 2 |
 | `sqldiff-equiv/src/equiv/eval.rs` | check | 5 |
 | `sqldiff-equiv/src/equiv/schema.rs` | check | 1 |
@@ -209,6 +209,7 @@ Counts of each kind of door in the non-test sources, comments left out. A change
 | `lists_stars` | HiddenTables (the `list_stars` flag) |
 | `is_star_view` | StarView |
 | `column_types` | ColumnNamed / SchemaTables |
+| `view_columns` | ViewFamily |
 | `ask` | replay: every Schema query again, through the check's own readers |
 | `table` | SchemaTables |
 | `view_column_is_not_char` | ViewFamily |
