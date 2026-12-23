@@ -81,7 +81,8 @@ pub enum Query {
     HiddenTables,
     /// The computed family map of a view typed from its source: only views
     /// with `kind == View && types_from_source && !star_outputs` count, and
-    /// the map is empty when two such views carry the name.
+    /// the map is empty when two such views carry the name. With it, the same
+    /// columns' base table columns (`Schema::view_columns`).
     ViewFamily(String),
     /// Whether a lower-case view name is a view whose `*` is read through
     /// (`Schema::star_views`, with `list_stars`: `visible_star`).

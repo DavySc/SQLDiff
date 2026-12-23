@@ -766,3 +766,147 @@ fn date_and_time_variables_are_judged_by_their_declared_types() {
         );
     }
 }
+
+/// As `run`, with a view `V` on each side defined by `view_ms` / `view_pg`
+/// over `M` (columns as `run`'s) and a table `O` (Id, Z).
+fn run_view(ms: &str, pg: &str, view_ms: &str, view_pg: &str, a: &str, b: &str) -> Report {
+    let ms = format!(
+        "CREATE TABLE dbo.M (Id int NOT NULL PRIMARY KEY, Mix {ms} NULL, N int NULL);\n\
+         CREATE TABLE dbo.O (Id int NOT NULL, Z int NULL);\n\
+         CREATE VIEW dbo.V AS {view_ms};"
+    );
+    let pg = format!(
+        "CREATE TABLE M (Id integer NOT NULL PRIMARY KEY, Mix {pg} NULL, N integer NULL);\n\
+         CREATE TABLE O (Id integer NOT NULL, Z integer NULL);\n\
+         CREATE VIEW V AS {view_pg};"
+    );
+    let opts = Options {
+        catalog_a: vec![Artifact::new("catalog.sql", Dialect::Tsql, &ms)],
+        catalog_b: vec![Artifact::new("catalog.sql", Dialect::Postgres, &pg)],
+        ..Options::default()
+    };
+    diff(
+        &Artifact::new("a.sql", Dialect::Tsql, a),
+        &Artifact::new("b.sql", Dialect::Postgres, b),
+        &opts,
+    )
+}
+
+const PLAIN: (&str, &str) = ("SELECT Id, Mix FROM dbo.M", "SELECT Id, Mix FROM M");
+const ALIASED: (&str, &str) = (
+    "SELECT m.Id, m.Mix AS Mix FROM dbo.M AS m WHERE m.Id > 0",
+    "SELECT m.Id, m.Mix AS Mix FROM M AS m WHERE m.Id > 0",
+);
+
+#[test]
+fn a_view_column_is_judged_by_the_base_column_it_reads() {
+    let reads = [
+        ("SELECT Mix FROM dbo.V;", "SELECT Mix FROM V;"),
+        ("SELECT v.Mix FROM dbo.V AS v;", "SELECT v.Mix FROM V AS v;"),
+        ("SELECT * FROM dbo.V;", "SELECT * FROM V;"),
+        (
+            "SELECT Mix FROM dbo.V JOIN dbo.O ON O.Id = V.Id;",
+            "SELECT Mix FROM V JOIN O ON O.Id = V.Id;",
+        ),
+        (
+            "SELECT x.Mix FROM (SELECT Mix FROM dbo.V) AS x;",
+            "SELECT x.Mix FROM (SELECT Mix FROM V) AS x;",
+        ),
+    ];
+    for view in [PLAIN, ALIASED] {
+        for (a, b) in reads {
+            let r = run_view("int", "integer", view.0, view.1, a, b);
+            assert!(equal(&r), "{a}: {:?} {:?}", r.verdict(), r.unknown_reasons);
+            for (ms, pg) in [("datetime", "date"), ("varchar(10)", "varchar(5)")] {
+                let r = run_view(ms, pg, view.0, view.1, a, b);
+                assert!(!equal(&r), "{ms}/{pg}: equal\n  {a}");
+                let said = format!("column v.mix is {ms} in SQL Server and {pg} in PostgreSQL");
+                assert!(
+                    format!("{:?} {:?}", r.unknown_reasons, r.findings)
+                        .to_lowercase()
+                        .contains(&said.to_lowercase()),
+                    "{a}: {:?}",
+                    r.unknown_reasons
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn computing_on_a_view_column_over_a_wider_integer_is_not_proven() {
+    let statements = [
+        ("SELECT Mix + 1 FROM dbo.V;", "SELECT Mix + 1 FROM V;"),
+        (
+            "SELECT Mix + 1 FROM dbo.V JOIN dbo.O ON O.Id = V.Id;",
+            "SELECT Mix + 1 FROM V JOIN O ON O.Id = V.Id;",
+        ),
+    ];
+    for (a, b) in statements {
+        let r = run_view("int", "integer", PLAIN.0, PLAIN.1, a, b);
+        assert!(equal(&r), "{a}: {:?} {:?}", r.verdict(), r.unknown_reasons);
+        let r = run_view("int", "bigint", PLAIN.0, PLAIN.1, a, b);
+        assert!(!equal(&r), "equal\n  {a}");
+    }
+}
+
+/// A view on one side only: its columns are judged against the other side's
+/// table.
+#[test]
+fn a_view_against_a_table_is_judged() {
+    let opts = |pg: &str| Options {
+        catalog_a: vec![Artifact::new(
+            "catalog.sql",
+            Dialect::Tsql,
+            "CREATE TABLE dbo.M (Mix date NULL);\nCREATE VIEW dbo.V AS SELECT Mix FROM dbo.M;",
+        )],
+        catalog_b: vec![Artifact::new(
+            "catalog.sql",
+            Dialect::Postgres,
+            format!("CREATE TABLE V (Mix {pg} NULL);"),
+        )],
+        ..Options::default()
+    };
+    for (pg, expected) in [("date", true), ("timestamp(3)", false)] {
+        let r = diff(
+            &Artifact::new("a.sql", Dialect::Tsql, "SELECT Mix FROM dbo.V;"),
+            &Artifact::new("b.sql", Dialect::Postgres, "SELECT Mix FROM V;"),
+            &opts(pg),
+        );
+        assert_eq!(
+            equal(&r),
+            expected,
+            "{pg}: {:?} {:?} {:?}",
+            r.verdict(),
+            r.findings,
+            r.unknown_reasons
+        );
+    }
+}
+
+/// A conversion check names the assumption a view column's pair rests on,
+/// and sees code on the column that visibly breaks it.
+#[test]
+fn datetime_through_a_view() {
+    let _ci = ci_collation_scope(true);
+    let view = ("SELECT Id, Mix FROM dbo.M", "SELECT Id, Mix FROM M");
+    let r = run_view(
+        "datetime",
+        "timestamp(3)",
+        view.0,
+        view.1,
+        "SELECT Mix FROM dbo.V;",
+        "SELECT Mix FROM V;",
+    );
+    assert!(equal(&r), "{:?}", r.unknown_reasons);
+    assert!(format!("{r:?}").contains("ASM-DATETIME-TICK"));
+    let r = run_view(
+        "datetime",
+        "timestamp(3)",
+        view.0,
+        view.1,
+        "SELECT Id FROM dbo.V WHERE Mix = '2020-01-01 00:00:00.001';",
+        "SELECT Id FROM V WHERE Mix = '2020-01-01 00:00:00.001';",
+    );
+    assert!(!equal(&r), "{:?}", r.verdict());
+}

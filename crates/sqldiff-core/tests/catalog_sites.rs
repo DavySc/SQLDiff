@@ -313,7 +313,7 @@ const SITES: &[Site] = &[
         file: "sqldiff-equiv/src/equiv/schema.rs",
         anchor: "types_from_source && !t.star_outputs",
         query: "`ViewFamily(name)`",
-        note: "Views typed from a source: every non-view table of the source's name under `eq_ignore_ascii_case`, and their columns; two views of a name give an empty map. A flag digest would be too coarse.",
+        note: "Views typed from a source: every non-view table of the source's name under `eq_ignore_ascii_case`, and their columns; two views of a name give an empty map. The answer holds the same columns' base columns (`view_columns`). A flag digest would be too coarse.",
     },
     Site {
         id: "A5",
@@ -506,6 +506,7 @@ const SCHEMA_METHODS: &[(&str, &str)] = &[
     ("lists_stars", "HiddenTables (the `list_stars` flag)"),
     ("is_star_view", "StarView"),
     ("column_types", "ColumnNamed / SchemaTables"),
+    ("view_columns", "ViewFamily"),
     (
         "ask",
         "replay: every Schema query again, through the check's own readers",
