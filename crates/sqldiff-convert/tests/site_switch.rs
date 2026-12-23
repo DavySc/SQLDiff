@@ -158,7 +158,6 @@ const REDUNDANT: &[&str] = &[
     "crates/sqldiff-equiv/src/equiv/canon.rs::period_omitted@let Some(t) = self.schema.table(Self::base_table(table)) else {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::total_order@match self.schema.table(Self::base_table(&table)) {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::user_fn@let found: Vec<&crate::catalog::Routine> = match view.routines(&parts) {",
-    "crates/sqldiff-equiv/src/equiv/canon.rs::view_column_ty@Some(self.schema.table(base)?.column(column)?.ty)",
     "crates/sqldiff-equiv/src/equiv/canon.rs::view_column_ty@if self.peer.is_none() || self.schema.table(table).is_some() {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::written@.table(Self::base_table(table))",
     "crates/sqldiff-equiv/src/equiv/mod.rs::read@Some((n, _)) => ddl::case_check(dd, &s.with_ddl(&n.text().to_string(), d)),",
@@ -175,10 +174,11 @@ const DOMINATED: &[&str] = &[
     // and then each side has touched those columns itself: `col_ty` (or
     // `written`) asked its own catalog for the same table, under its own
     // side of the read set. For a name that is no table it asks for the
-    // view's columns (`view_columns`), whose `ViewFamily` answer the other
-    // reads cover on these trees.
-    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@let view = s.view_columns(table);",
+    // view's columns (`view_reads`): the same edits change the `Table`
+    // answer the binder takes of the view, which holds the copied types.
     "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@s.table(table).map_or_else(",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::view_reads@let view = s.view_columns(name).into_iter().flatten();",
+    "crates/sqldiff-equiv/src/equiv/canon.rs::view_reads@view.filter_map(|(c, (base, column))| Some((c, s.table(base)?.column(column)?)))",
     "crates/sqldiff-core/src/bind/query.rs::lookup_table_silent@_ => match self.input.view.table(parts) {",
     "crates/sqldiff-equiv/src/equiv/canon.rs::visible_star@b.derived.is_none() && self.schema.is_star_view(&lc(Self::base_table(&b.table)))",
     "crates/sqldiff-equiv/src/equiv/call.rs::switches@let pt = match pv.table(&pparts) {",
@@ -191,15 +191,7 @@ const DOMINATED: &[&str] = &[
 
 /// Sites whose read sets change but that no generated edit kills: work for
 /// the generator.
-///
-/// Both read a view's base column (`Schema::view_columns`): the generated
-/// trees have no edit that changes a base column under a view and, with it
-/// alone, a result. `view_column_ty` feeds only the breaks that
-/// `column_pairs` judges.
-const GAP: &[&str] = &[
-    "crates/sqldiff-equiv/src/equiv/canon.rs::column_pairs@let decl = |base: &str, column: &str| s.table(base)?.column(column)?.decl.clone();",
-    "crates/sqldiff-equiv/src/equiv/canon.rs::view_column_ty@let (base, column) = self.schema.view_columns(table)?.get(&col.to_lowercase())?;",
-];
+const GAP: &[&str] = &[];
 
 /// The site switch is global: a test that lists the sites of a run, and one
 /// that resumes a run (which replays reads from other places), take turns.

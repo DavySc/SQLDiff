@@ -922,6 +922,15 @@ fn cte_columns(
     Ok((terms, columns))
 }
 
+/// The columns of the view `name` that are plain reads of a base table's
+/// column, each with that column (`Schema::view_columns`). One place asks
+/// the catalog, for the lowering and for `column_pairs`.
+fn view_reads<'s>(s: &'s Schema, name: &str) -> Vec<(&'s String, &'s super::schema::Column)> {
+    let view = s.view_columns(name).into_iter().flatten();
+    view.filter_map(|(c, (base, column))| Some((c, s.table(base)?.column(column)?)))
+        .collect()
+}
+
 fn lc(s: &str) -> String {
     let (stored, quoted) = match s.strip_prefix('"') {
         Some(q) => (q.to_string(), true),
@@ -1406,8 +1415,9 @@ impl<'a> Canon<'a> {
         if self.peer.is_none() || self.schema.table(table).is_some() {
             return None;
         }
-        let (base, column) = self.schema.view_columns(table)?.get(&col.to_lowercase())?;
-        Some(self.schema.table(base)?.column(column)?.ty)
+        let col = col.to_lowercase();
+        let reads = view_reads(self.schema, table);
+        reads.into_iter().find(|r| *r.0 == col).map(|r| r.1.ty)
     }
 
     fn touch(&self, table: &str, col: &str) {
@@ -1698,15 +1708,12 @@ impl<'a> Canon<'a> {
         // A name that is no table may be a view: each column it reads plainly
         // from a base table has that column's type.
         let known = |s: &Schema, table: &str| -> Vec<(String, Option<Type>)> {
-            let decl = |base: &str, column: &str| s.table(base)?.column(column)?.decl.clone();
             s.table(table).map_or_else(
                 || {
-                    let view = s.view_columns(table);
-                    view.map_or_else(Vec::new, |v| {
-                        v.iter()
-                            .map(|(c, (t, sc))| (c.clone(), decl(t, sc)))
-                            .collect()
-                    })
+                    view_reads(s, table)
+                        .into_iter()
+                        .map(|(c, base)| (c.clone(), base.decl.clone()))
+                        .collect()
                 },
                 |t| {
                     t.columns

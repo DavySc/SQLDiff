@@ -49,7 +49,7 @@ fn recheck_at_most(e: &Edit) -> usize {
         Edit::AddRoutine | Edit::DropRoutine | Edit::AddTrigger => 6,
         Edit::ViewBody => 8,
         Edit::ChangeParameterType | Edit::AddSchemaTable => 7,
-        Edit::BaseDrop => 8,
+        Edit::BaseDrop => 10,
         Edit::DropTrigger | Edit::RetargetTrigger => 4,
         Edit::VersioningOn
         | Edit::DropAllTables
@@ -73,7 +73,7 @@ fn recheck_at_most(e: &Edit) -> usize {
         | Edit::HistoryDroppedMovedTrigger
         | Edit::HandWritten => usize::MAX / 2,
         Edit::AddBitColumn | Edit::RetypeSink | Edit::AddStatusRoutine => usize::MAX / 2,
-        Edit::BaseTriggerEvent | Edit::TargetBaseTriggerEvent => 5,
+        Edit::BaseTriggerEvent | Edit::TargetBaseTriggerEvent | Edit::RetypeViewBase => 5,
         Edit::BaseRetype => 6,
         Edit::BaseTable => 5,
         Edit::SplitBase => 13,
@@ -101,6 +101,7 @@ fn drafts_at_most(e: &Edit) -> usize {
         | Edit::TargetLookalikes
         | Edit::NoBaseB
         | Edit::TargetBaseTriggerEvent
+        | Edit::RetypeViewBase
         | Edit::HandWritten => 0,
         Edit::NoOpComment => 1,
         // A column edit that keeps the set of column types changes the
@@ -201,6 +202,11 @@ fn only(e: &Edit) -> bool {
 
 /// Edits the probe cannot show on a dependent, with why.
 const EXEMPT: &[(Dialect, &str, &str)] = &[
+    (
+        Dialect::Db2i,
+        "RetypeViewBase",
+        "it changes only a target column type, which the column-pair check reads for T-SQL against PostgreSQL",
+    ),
     (
         Dialect::Postgres,
         "ViewLookalike",

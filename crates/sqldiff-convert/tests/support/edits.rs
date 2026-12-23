@@ -167,6 +167,9 @@ pub struct Model {
     pub moved_truncate: bool,
     /// Raw text appended to the PostgreSQL base catalog.
     pub pg_extra: String,
+    /// The type of `Vb.Col` in the target base catalog is `bigint` while the
+    /// source one stays `int`. `Vb` is read through the view `VbV` only.
+    pub wide_view_base: bool,
 }
 
 /// Which base tree the generator starts from.
@@ -399,6 +402,7 @@ impl Model {
             lone_truncate: false,
             moved_truncate: false,
             pg_extra: String::new(),
+            wide_view_base: false,
         }
     }
 
@@ -494,6 +498,42 @@ impl Model {
             .map(|t| create_table(t, d))
             .collect::<Vec<_>>()
             .join("\n");
+        if !self.base.is_empty() {
+            // A view of the base catalogs over a base table that no file
+            // names: what a statement on the view's columns takes their types
+            // from.
+            let wide = self.wide_view_base && d != Dialect::Tsql;
+            s.push('\n');
+            s.push_str(&create_table(
+                &Table {
+                    schema: "dbo".into(),
+                    name: "Vb".into(),
+                    cols: vec![
+                        key(),
+                        col("Col", if wide { "bigint" } else { "int" }, true),
+                        col("At", "datetime", true),
+                    ],
+                    index: None,
+                    versioned: false,
+                },
+                d,
+            ));
+            let schema = if d == Dialect::Postgres {
+                "public"
+            } else {
+                "dbo"
+            };
+            s.push_str(&format!(
+                "CREATE VIEW {0}.{1} AS SELECT {2}, {3}, {4} FROM {0}.{5};\n{6}",
+                q(d, schema),
+                q(d, "VbV"),
+                q(d, "Id"),
+                q(d, "Col"),
+                q(d, "At"),
+                q(d, "Vb"),
+                if d == Dialect::Tsql { "GO\n" } else { "" }
+            ));
+        }
         if (d == Dialect::Tsql && self.look_a) || (d != Dialect::Tsql && self.look_b) {
             // Tables of another schema with the names the tree uses.
             for n in [
@@ -841,6 +881,18 @@ fn dependents() -> Vec<(String, String)> {
         "ViewFilter".into(),
         "INSERT INTO dbo.Sink (Id) SELECT Id FROM dbo.V1 WHERE C0 = N'a'".into(),
     );
+    // Columns of a view of the base catalog, judged by the columns of the
+    // table under it: arithmetic (`RetypeViewBase` widens one in the target)
+    // and a comparison that rests on the datetime pair.
+    add(
+        "ViewSum".into(),
+        "INSERT INTO dbo.Sink (Id) SELECT Col + 1 FROM dbo.VbV".into(),
+    );
+    add(
+        "ViewTick".into(),
+        "INSERT INTO dbo.Sink (Id) SELECT Id FROM dbo.VbV WHERE At = '2020-01-01 00:00:00.001'"
+            .into(),
+    );
     add(
         "FunctionInt".into(),
         "INSERT INTO dbo.Sink (Id) SELECT dbo.F0(@x)".into(),
@@ -925,6 +977,7 @@ fn ty_in(d: Dialect, ty: &str) -> String {
         "nvarchar(40)" | "varchar(20)" => "varchar(40)".to_string(),
         "datetime2(3)" => "timestamp(3)".to_string(),
         "bit" => "smallint".to_string(),
+        "datetime" => "timestamp(3)".to_string(),
         "uniqueidentifier" => "char(36)".to_string(),
         t => t.to_string(),
     }
@@ -1121,6 +1174,9 @@ pub enum Edit {
     /// The first `bit` column of the catalog appears, in a table nothing
     /// names: only `ColumnTypes` (pass 1) changes for most drafts.
     AddBitColumn,
+    /// The column under a view of the base catalogs is wider in the target
+    /// one: the view is as written, its column is another type.
+    RetypeViewBase,
 }
 
 pub const ALL_EDITS: &[Edit] = &[
@@ -1175,6 +1231,7 @@ pub const ALL_EDITS: &[Edit] = &[
     Edit::VersioningToggle,
     Edit::HandWritten,
     Edit::AddBitColumn,
+    Edit::RetypeViewBase,
 ];
 
 impl Edit {
@@ -1444,6 +1501,10 @@ impl Edit {
             Edit::TargetBaseTriggerEvent => {
                 m.tr1_target_update = true;
                 "the target base trigger tr1 fires on UPDATE".into()
+            }
+            Edit::RetypeViewBase => {
+                m.wide_view_base = true;
+                "target base catalog: Vb.Col becomes bigint".into()
             }
             Edit::AddBitColumn => {
                 let t = m.tables.iter().position(|t| t.name == "X0").unwrap_or(0);
