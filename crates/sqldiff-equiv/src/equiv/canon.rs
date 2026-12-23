@@ -2066,7 +2066,9 @@ impl<'a> Canon<'a> {
     /// branch type). SQL Server converts the string to the other branch's
     /// type, precision and scale included (`'…12:00:00.5'` beside
     /// `datetime2(0)` is 12:00:01); PostgreSQL reads a literal without them
-    /// (12:00:00.5), and rejects a string that is not a literal (#546).
+    /// (12:00:00.5), and rejects a string that is not a literal (#546). A
+    /// number must be in the range of an integer, real or float branch type,
+    /// and such a type of unknown width accepts none.
     fn string_branches(&mut self, vals: &[(Term, Option<Ty>)]) -> R<()> {
         if self.d != Dialect::Tsql || self.other != Some(Dialect::Postgres) {
             return Ok(());
@@ -2099,8 +2101,8 @@ impl<'a> Canon<'a> {
                     Some(literal::Branch::Exact { p, s })
                 }
                 (Fam::Int, Some(1), _) | (Fam::Bool, ..) => Some(literal::Branch::Bit),
-                (Fam::Int, ..) => Some(literal::Branch::Int),
-                (Fam::Float, ..) => Some(literal::Branch::Float),
+                (Fam::Int, Some(bits), _) => Some(literal::Branch::Int(bits)),
+                (Fam::Float, Some(bits), _) => Some(literal::Branch::Float(bits)),
                 (Fam::Uuid, ..) => Some(literal::Branch::Uuid),
                 (
                     Fam::Timestamp
@@ -2108,7 +2110,9 @@ impl<'a> Canon<'a> {
                     | Fam::Time
                     | Fam::Exact
                     | Fam::Money
-                    | Fam::Binary,
+                    | Fam::Binary
+                    | Fam::Int
+                    | Fam::Float,
                     ..,
                 ) => None,
                 _ => continue,

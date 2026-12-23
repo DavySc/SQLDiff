@@ -5,8 +5,8 @@
 use sqldiff_core::equiv::compare::ci_collation_scope;
 use sqldiff_core::{diff, Artifact, Dialect, Options, Report, Verdict};
 
-const MS: &str = "CREATE TABLE dbo.M (Id int NOT NULL, T0 datetime2(0) NULL, T3 datetime2(3) NULL, Dt datetime NULL, Sm smalldatetime NULL, D date NULL, Ti time(0) NULL, Dc decimal(10,2) NULL, F float NULL, S varchar(30) NULL);";
-const PG: &str = "CREATE TABLE M (Id integer NOT NULL, T0 timestamp(0) NULL, T3 timestamp(3) NULL, Dt timestamp(3) NULL, Sm timestamp(0) NULL, D date NULL, Ti time(0) NULL, Dc numeric(10,2) NULL, F double precision NULL, S varchar(30) NULL);";
+const MS: &str = "CREATE TABLE dbo.M (Id int NOT NULL, T0 datetime2(0) NULL, T3 datetime2(3) NULL, Dt datetime NULL, Sm smalldatetime NULL, D date NULL, Ti time(0) NULL, Dc decimal(10,2) NULL, F float NULL, S varchar(30) NULL, Tn tinyint NULL, Sn smallint NULL, R real NULL);";
+const PG: &str = "CREATE TABLE M (Id integer NOT NULL, T0 timestamp(0) NULL, T3 timestamp(3) NULL, Dt timestamp(3) NULL, Sm timestamp(0) NULL, D date NULL, Ti time(0) NULL, Dc numeric(10,2) NULL, F double precision NULL, S varchar(30) NULL, Tn smallint NULL, Sn smallint NULL, R real NULL);";
 
 fn run(a: &str, b: &str) -> Report {
     let opts = Options {
@@ -87,6 +87,10 @@ fn a_literal_both_engines_read_alike_stays_equal() {
         "COALESCE(Dc, '1.50')",
         "COALESCE(Id, '7')",
         "COALESCE(F, '0.1')",
+        "COALESCE(Sn, '-32768')",
+        "COALESCE(Id, '2147483647')",
+        "COALESCE(R, '0.5')",
+        "COALESCE(Tn, '255')",
         "CASE WHEN Id = 1 THEN S ELSE '2020-01-01T12:00:00.5' END",
     ] {
         same(expr, true);
@@ -114,5 +118,19 @@ fn a_literal_that_changes_is_not_shown_equal() {
         "CASE WHEN Id = 1 THEN T0 WHEN Id = 2 THEN T3 ELSE '2020-01-01T12:00:00.5' END",
     ] {
         same(expr, false);
+    }
+    // Outside the type's range: SQL Server fails on the rows that take the
+    // literal, and PostgreSQL (smallint for tinyint) returns it or fails at
+    // once.
+    let zeros = "0".repeat(400);
+    for expr in [
+        "COALESCE(Tn, '300')".to_string(),
+        "COALESCE(Sn, '70000')".to_string(),
+        "COALESCE(Id, '99999999999')".to_string(),
+        format!("COALESCE(F, '1{zeros}')"),
+        format!("COALESCE(F, '0.{zeros}1')"),
+        format!("COALESCE(R, '1{}')", "0".repeat(39)),
+    ] {
+        same(&expr, false);
     }
 }
