@@ -1819,13 +1819,19 @@ fn same_stmt_in(
             None => Same::Yes(asms),
         };
     }
+    let mut excluded = None;
     for m in &c.mismatches {
         if let Some((class, rule, witness)) = compare::explain(m, na, nb) {
-            return Same::No(class, rule, witness);
+            match compare::excluded_witness(m, &tx, &ty) {
+                Some(why) => excluded = excluded.or(Some(why)),
+                None => return Same::No(class, rule, witness),
+            }
         }
     }
     let m = &c.mismatches[0];
-    Same::Unknown(compare::describe_unknown(m, na, nb).unwrap_or_else(|| compare::mismatch_text(m)))
+    Same::Unknown(excluded.unwrap_or_else(|| {
+        compare::describe_unknown(m, na, nb).unwrap_or_else(|| compare::mismatch_text(m))
+    }))
 }
 
 /// Constraint names are scoped differently: T-SQL keeps every constraint
@@ -4803,6 +4809,12 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
         {
             out.assume(asm::make(call::asms::PARAM_TYPMOD));
         }
+        fixed_lengths(
+            (ua.dialect, x.ty),
+            (ub.dialect, y.ty),
+            &format!("parameter {}", i + 1),
+            out,
+        );
         temporal_types(
             (ua.dialect, x.ty, x.decl.as_ref()),
             (ub.dialect, y.ty, y.decl.as_ref()),
@@ -4833,6 +4845,12 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
             ));
         }
     }
+    fixed_lengths(
+        (ua.dialect, ua.returns),
+        (ub.dialect, ub.returns),
+        "the return value",
+        out,
+    );
     temporal_types(
         (ua.dialect, ua.returns, ua.returns_decl.as_ref()),
         (ub.dialect, ub.returns, ub.returns_decl.as_ref()),
@@ -4850,6 +4868,31 @@ fn signature(ua: &Unit, ub: &Unit, na: &str, nb: &str, out: &mut Outcome) {
             "Returned values fit the shorter of the declared return types",
         )),
         _ => {}
+    }
+}
+
+/// A parameter or return value declared `char(n)` or `nchar(n)` on both
+/// sides of a comparison with T-SQL, with another `n`: not shown equivalent
+/// (#544). T-SQL pads the value to its own length, and no assumption covers
+/// that: ASM-ARGUMENT-LENGTHS and ASM-RETURN-LENGTHS are about values that
+/// fit the shorter type, and ASM-PG-PARAMETER-TYPMOD cannot then hold for
+/// both lengths.
+fn fixed_lengths(
+    x: (Dialect, Option<schema::Ty>),
+    y: (Dialect, Option<schema::Ty>),
+    what: &str,
+    out: &mut Outcome,
+) {
+    if x.0 != Dialect::Tsql && y.0 != Dialect::Tsql {
+        return;
+    }
+    let fixed = |t: Option<schema::Ty>| t.filter(|t| t.fam == schema::Fam::Char)?.len;
+    if let (Some(n), Some(m)) = (fixed(x.1), fixed(y.1)) {
+        if n != m {
+            out.unknown_reasons.push(format!(
+                "{what} is a fixed-length string of {n} characters on one side and {m} on the other: a value is padded with blanks to the declared length"
+            ));
+        }
     }
 }
 
@@ -6120,8 +6163,10 @@ fn compare_pair(
     }
     let mut explained = Vec::new();
     let mut unexplained = Vec::new();
+    let mut excluded = None;
     for m in &c.mismatches {
-        match compare::explain(m, &na, &nb) {
+        let filtered = compare::excluded_witness(m, &x.term, &y.term);
+        match compare::explain(m, &na, &nb).filter(|_| filtered.is_none()) {
             Some(e) => {
                 if !explained
                     .iter()
@@ -6132,6 +6177,7 @@ fn compare_pair(
             }
             None => unexplained.push(m),
         }
+        excluded = excluded.or(filtered);
     }
     if !explained.is_empty() {
         for s in &asms {
@@ -6179,8 +6225,9 @@ fn compare_pair(
         }
     }
     let m = unexplained[0];
-    let mut what =
-        compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m));
+    let mut what = excluded.unwrap_or_else(|| {
+        compare::describe_unknown(m, &na, &nb).unwrap_or_else(|| compare::mismatch_text(m))
+    });
     if let Some(why) = x.breaks.as_ref().or(y.breaks.as_ref()) {
         what = format!("{what}; {why}");
     }

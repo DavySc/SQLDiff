@@ -2059,6 +2059,83 @@ impl<'a> Canon<'a> {
             .collect()
     }
 
+    /// Refuses a T-SQL CASE or COALESCE (compared with PostgreSQL) whose
+    /// branches mix strings with a date, time, number, bit, uniqueidentifier
+    /// or binary value unless every string is a literal that both engines
+    /// read as the same value (`literal::same_in_branch`, for every such
+    /// branch type). SQL Server converts the string to the other branch's
+    /// type, precision and scale included (`'…12:00:00.5'` beside
+    /// `datetime2(0)` is 12:00:01); PostgreSQL reads a literal without them
+    /// (12:00:00.5), and rejects a string that is not a literal (#546). A
+    /// number must be in the range of an integer, real or float branch type,
+    /// and such a type of unknown width accepts none.
+    fn string_branches(&mut self, vals: &[(Term, Option<Ty>)]) -> R<()> {
+        if self.d != Dialect::Tsql || self.other != Some(Dialect::Postgres) {
+            return Ok(());
+        }
+        let strings: Vec<&Term> = vals
+            .iter()
+            .filter(|(t, ty)| {
+                t.is("str")
+                    || ty.is_some_and(|ty| matches!(ty.fam, Fam::Char | Fam::VarChar | Fam::Text))
+            })
+            .map(|v| &v.0)
+            .collect();
+        if strings.is_empty() {
+            return Ok(());
+        }
+        for (v, ty) in self.clocked(vals) {
+            let Some(ty) = ty else { continue };
+            if v.is("str") || v.is("null") || v.atom() == Some("null") {
+                continue;
+            }
+            // `None`: a type of unknown precision or scale, or one no literal
+            // is known to read into alike.
+            let branch = match (ty.fam, ty.len, ty.scale) {
+                (Fam::Date, ..) => Some(literal::Branch::Date),
+                (Fam::Timestamp, _, Some(300)) => Some(literal::Branch::Datetime),
+                (Fam::Timestamp, _, Some(60)) => Some(literal::Branch::Smalldatetime),
+                (Fam::Timestamp, Some(p), None) => Some(literal::Branch::DateTime2(p)),
+                (Fam::Time, Some(p), _) => Some(literal::Branch::Time(p)),
+                (Fam::Exact | Fam::Money, Some(p), Some(s)) => {
+                    Some(literal::Branch::Exact { p, s })
+                }
+                (Fam::Int, Some(1), _) | (Fam::Bool, ..) => Some(literal::Branch::Bit),
+                (Fam::Int, Some(bits), _) => Some(literal::Branch::Int(bits)),
+                (Fam::Float, Some(bits), _) => Some(literal::Branch::Float(bits)),
+                (Fam::Uuid, ..) => Some(literal::Branch::Uuid),
+                (
+                    Fam::Timestamp
+                    | Fam::TimestampTz
+                    | Fam::Time
+                    | Fam::Exact
+                    | Fam::Money
+                    | Fam::Binary
+                    | Fam::Int
+                    | Fam::Float,
+                    ..,
+                ) => None,
+                _ => continue,
+            };
+            for s in &strings {
+                let read = s
+                    .is("str")
+                    .then(|| s.kid(0)?.atom())
+                    .flatten()
+                    .zip(branch)
+                    .and_then(|(s, b)| literal::same_in_branch(s, b));
+                match read {
+                    Some(Some(asm)) => self.assume(asm),
+                    Some(None) => {}
+                    None => {
+                        return Err("a string beside a value of another type in CASE or COALESCE: SQL Server converts it to that type, precision and scale included, and PostgreSQL may keep another value or reject it".to_string())
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a value of type `src` is stored in `dst` unchanged. A string,
     /// number or time of unknown length or precision does not fit a bounded
     /// one (give a clock read its type first, `clock_ty`).
@@ -3001,6 +3078,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut vals) {
                     return Ok((err, None));
                 }
+                self.string_branches(&vals)?;
                 // The first typed THEN result. A CASE whose THEN results
                 // are all NULL constants has its ELSE's type (#526); with a
                 // THEN of unknown type it has none, whatever the ELSE.
@@ -3964,6 +4042,7 @@ impl<'a> Canon<'a> {
                 if let Some(err) = self.bool_mix(&mut args) {
                     return Ok((err, None));
                 }
+                self.string_branches(&args)?;
                 let first = args.iter().find_map(|x| x.1);
                 let ty = self.widen_float(branches_ty(first, &self.clocked(&args)), &args);
                 portable("coalesce", args, ty)

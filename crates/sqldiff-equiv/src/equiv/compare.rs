@@ -626,6 +626,78 @@ fn conv_view(t: &Term) -> Option<ConvView<'_>> {
     }
 }
 
+/// The operand of a double-to-single conversion whose witness is a value too
+/// small for a single (1e-50). Only for a column or parameter, which can hold
+/// it; an expression or a local variable may never be that small.
+fn underflows<'a>(tsql: &ConvView<'a>, pg: &ConvView<'a>) -> Option<&'a Term> {
+    if (tsql.dialect, pg.dialect) != (Some("tsql"), Some("postgres")) || tsql.v != pg.v {
+        return None;
+    }
+    let dst = ty_parts(tsql.dst)?;
+    let double = |t: TyParts| t.fam == "Float" && t.len == Some(53);
+    let param = tsql.v.is("sym")
+        && tsql
+            .v
+            .kid(0)
+            .and_then(Term::atom)
+            .is_some_and(|s| s.starts_with('p'));
+    (tsql.dst == pg.dst
+        && dst.fam == "Float"
+        && dst.len == Some(24)
+        && double(tsql.src?)
+        && double(pg.src?)
+        && (tsql.v.is("col") || param))
+        .then_some(tsql.v)
+}
+
+/// Why the value of `m`'s underflow witness (`underflows`) may never reach
+/// the conversion in the statements `a` and `b`, so that the witness claims
+/// nothing: the operand is read through a derived table (which may filter it,
+/// or compute it), or it is used elsewhere in a way that may filter or guard
+/// the row (`WHERE F > 1`, a join condition, `CASE WHEN F > 1`). A use inside
+/// the conversion itself filters nothing: PostgreSQL fails on the value right
+/// there (`WHERE CAST(F AS real) = 0`). `None` for every other mismatch.
+pub fn excluded_witness(m: &Mismatch, a: &Term, b: &Term) -> Option<String> {
+    let pair = |x: &Term, y: &Term| {
+        let (x, y) = (conv_view(x)?, conv_view(y)?);
+        underflows(&x, &y).or_else(|| underflows(&y, &x)).cloned()
+    };
+    let v = m
+        .parent_a
+        .as_ref()
+        .zip(m.parent_b.as_ref())
+        .and_then(|(x, y)| pair(x, y))
+        .or_else(|| pair(&m.a, &m.b))?;
+    let derived = v.is("col")
+        && v.kid(0).and_then(Term::atom).is_some_and(|t| {
+            ["sub:", "rec:", "oj:", "?"]
+                .iter()
+                .any(|p| t.starts_with(p))
+        });
+    (derived || may_filter(a, &v) || may_filter(b, &v)).then(|| {
+        format!(
+            "{} is converted from a double to a single (real), where a value too small for a single (1e-50) is 0 in SQL Server and an underflow error in PostgreSQL, but the statement may filter such a value out before the conversion",
+            render(&v)
+        )
+    })
+}
+
+/// Whether `v` is used in `t` other than as a selected, stored, grouped or
+/// ordered value, or as the operand of a conversion to a single.
+fn may_filter(t: &Term, v: &Term) -> bool {
+    let Term::N(head, kids) = t else {
+        return false;
+    };
+    if conv_view(t).is_some_and(|c| {
+        c.v == v && ty_parts(c.dst).is_some_and(|d| d.fam == "Float" && d.len == Some(24))
+    }) {
+        return false;
+    }
+    let carries = matches!(head.as_str(), "item" | "items" | "kv" | "group" | "ord");
+    kids.iter()
+        .any(|k| if k == v { !carries } else { may_filter(k, v) })
+}
+
 /// A conversion that gives different results in T-SQL and PostgreSQL, with
 /// a value that shows it (each checked on SQL Server 2022 and PostgreSQL 18,
 /// eval/casts). Only for the same operand converted to the same type.
@@ -705,23 +777,8 @@ fn explain_conv(
             _ => None,
         };
     }
-    // A double to a single: a value too small for a single. Only for a
-    // column or parameter, which can hold it; an expression or a local
-    // variable may never be that small.
-    let param = tsql.v.is("sym")
-        && tsql
-            .v
-            .kid(0)
-            .and_then(Term::atom)
-            .is_some_and(|s| s.starts_with('p'));
-    if dst.fam == "Float"
-        && dst.len == Some(24)
-        && src_t.fam == "Float"
-        && src_p.fam == "Float"
-        && src_t.len == Some(53)
-        && src_p.len == Some(53)
-        && (tsql.v.is("col") || param)
-    {
+    // A double to a single: a value too small for a single.
+    if underflows(tsql, pg).is_some() {
         return diff(
             "equiv.cast-rounding",
             format!("For {what} = 1e-50, {sx} converts it to a single (real) as 0 and {sy} fails (value out of range: underflow)."),
