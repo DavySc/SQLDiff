@@ -505,10 +505,15 @@ fn after_fault(o: &Outcome) -> Option<NodeId> {
 /// The routine carries on past the failing statement without a handler and
 /// runs more of its own statements: the caller's error status (`@@ERROR`) is
 /// reset by them, so only the message tells the caller something failed.
+///
+/// Any statement counts, a plain `SET` too. An outcome a budget cut may also
+/// carry on: that its trace holds nothing after the fault, or that the path
+/// kept ends by raising, says nothing about what was not run (past the step
+/// cut, or in a branch the path budget dropped). Such an outcome is imprecise,
+/// so what is found with it is unknown, never different.
 fn continues(o: &Outcome) -> bool {
     matches!(o.fault_route, Some(Routed::Next(_)))
-        && after_fault(o).is_some()
-        && !matches!(o.exit, Exit::Raised(_))
+        && (!o.cut.is_empty() || (after_fault(o).is_some() && !matches!(o.exit, Exit::Raised(_))))
 }
 
 /// The slots on which two shared fate arrays differ, remembered per pair of
@@ -891,9 +896,13 @@ fn spelling(
 /// No rule of the model anchors a finding on any other statement. [`diff`]
 /// anchors on write keys, the caller's work, `exit`, the faulted write and
 /// temporary reads; [`Collector::faults`] injects faults only at writes both
-/// sides perform. So a plain `SET`, `PRINT` or `DECLARE` gets the same from
-/// the model whether a path reached it or a step or path budget cut the path
-/// first: nothing. Its unit rests on statement-level equivalence.
+/// sides perform. So a plain `SET`, `PRINT` or `DECLARE` carries no finding of
+/// its own when a step or path budget cuts before it, and its unit rests on
+/// statement-level equivalence.
+///
+/// The model does observe that such a statement runs: after a failing write it
+/// is what makes the routine carry on ([`continues`], which anchors on the
+/// write). So a cut outcome is taken to carry on, whatever its trace holds.
 ///
 /// A rule that anchors on other statements, or faults them, must widen this.
 fn compared_by_model(s: &Stmt) -> bool {
@@ -1232,8 +1241,20 @@ fn diff(
                 let next = after_fault(oc)
                     .map(|n| c.line(n))
                     .filter(|l| !l.is_empty())
-                    .map(|l| format!(" ({l} runs next)"))
-                    .unwrap_or_default();
+                    .map(|l| format!(" ({l} runs next)"));
+                // A cut run has no end to report, and may not have reached a
+                // next statement.
+                if !oc.cut.is_empty() {
+                    let next = next.unwrap_or_else(|| {
+                        " (the run was cut before it reached a next statement)".to_string()
+                    });
+                    return format!(
+                        "{} reports the error and goes on{next}; a budget cut the run, so how the call ends is not known and it may carry on, letting the caller's batch commit its work; {} raises the error, so the calling statement fails and a caller's transaction block is aborted",
+                        c.name(),
+                        x.name()
+                    );
+                }
+                let next = next.unwrap_or_default();
                 let ends = match &oc.exit {
                     Exit::Code(code) => format!("returns code {code}"),
                     _ => "returns normally".to_string(),
@@ -1467,6 +1488,9 @@ fn side_outcome(s: &SideIr, o: &Outcome) -> SideOutcome {
                 "reports the error and goes on with the next statement (line {})",
                 s.line_text(l)
             ),
+            None if !o.cut.is_empty() => {
+                "reports the error and goes on; the run was cut before a next statement".to_string()
+            }
             None => "reports the error and goes on; nothing else runs".to_string(),
         },
         Some(Routed::Exit) => "leaves the routine with the error".to_string(),

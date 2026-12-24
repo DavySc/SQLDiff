@@ -223,3 +223,105 @@ fn statements_the_path_budget_dropped_are_not_proven() {
         Verdict::Equal | Verdict::EqualUnderAssumptions
     ));
 }
+
+/// A T-SQL and a PostgreSQL routine whose `INSERT` fails: T-SQL carries on
+/// with the statements after it, PostgreSQL raises. `before` and `after` are
+/// the plain assignments around the write on each side (A, B).
+fn carries_on(before: (usize, usize), after: usize) -> Report {
+    let a = format!(
+        "CREATE PROCEDURE p @a int AS\nBEGIN\n  DECLARE @i int = 0;\n{}  INSERT INTO t1 (x) VALUES (2);\n{}END\nGO\n",
+        "  SET @i = 7;\n".repeat(before.0),
+        "  SET @i = 7;\n".repeat(after),
+    );
+    let b = format!(
+        "CREATE PROCEDURE p(p_a int) LANGUAGE plpgsql AS $$\nDECLARE v_i int := 0;\nBEGIN\n{}  INSERT INTO t1 (x) VALUES (2);\n{}END;\n$$;\n",
+        "  v_i := 7;\n".repeat(before.1),
+        "  v_i := 7;\n".repeat(after),
+    );
+    run_postgres(&a, &b)
+}
+
+fn run_postgres(a: &str, b: &str) -> Report {
+    diff(
+        &Artifact::new("a.sql", Dialect::Tsql, a),
+        &Artifact::new("b.sql", Dialect::Postgres, b),
+        &Options::default(),
+    )
+}
+
+/// The pair is not equal, and the failing write or a budget says why.
+fn assert_not_equal_on_the_write(r: &Report, what: &str) {
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| f.rule == "txn.caller-continuation" || f.rule == "equiv.budget"),
+        "{what}: {:?} {:#?}",
+        r.verdict(),
+        r.findings
+    );
+    assert!(
+        !matches!(r.verdict(), Verdict::Equal | Verdict::EqualUnderAssumptions),
+        "{what}"
+    );
+}
+
+/// The step budget (4000 CFG nodes a path) may cut a run between the failing
+/// write and the next statement, which is plain and carries no finding of its
+/// own. The cut run still carries on: every filler count around the cut
+/// leaves a finding, never "nothing ran after the failure".
+#[test]
+fn a_step_cut_after_a_failing_write_is_not_the_end_of_the_routine() {
+    for n in 3992..=4000 {
+        let r = carries_on((n, n), 3);
+        assert_not_equal_on_the_write(&r, &format!("n = {n}"));
+    }
+    // Cut after the write, before the next statement: unknown, never
+    // different, and the text does not claim what runs next.
+    let r = carries_on((3997, 3997), 3);
+    let f = r
+        .findings
+        .iter()
+        .find(|f| f.rule == "txn.caller-continuation")
+        .unwrap_or_else(|| panic!("{:#?}", r.findings));
+    assert_eq!(f.verdict, Verdict::Unknown, "{f:#?}");
+    assert!(
+        f.witness.contains("cut before it reached a next statement"),
+        "{}",
+        f.witness
+    );
+}
+
+/// A side whose failing write raises on its last step within the budget still
+/// raises: the exit node it goes to is not cut into a normal end.
+#[test]
+fn a_raise_on_the_last_step_of_the_budget_is_not_a_normal_end() {
+    for m in 3995..=4000 {
+        let r = carries_on((5, m), 3);
+        assert_not_equal_on_the_write(&r, &format!("m = {m}"));
+    }
+}
+
+/// The path budget likewise: the `ELSE` side holds the failing write and,
+/// after it, a condition whose kept branch is empty and whose dropped branch
+/// holds the only next statement. The `THEN` side's conditions use up the
+/// paths first and do not lead to the write, so nothing marks the write
+/// itself as cut.
+#[test]
+fn a_path_cut_after_a_failing_write_is_not_the_end_of_the_routine() {
+    for n in [2, 8, 10] {
+        let ta: String = (0..n)
+            .map(|i| format!("    IF @a = {i} SET @i = 1;\n"))
+            .collect();
+        let tb: String = (0..n)
+            .map(|i| format!("    IF p_a = {i} THEN v_i := 1; END IF;\n"))
+            .collect();
+        let a = format!(
+            "CREATE PROCEDURE p @a int AS\nBEGIN\n  DECLARE @i int = 0;\n  IF @a > 0\n  BEGIN\n{ta}  END\n  ELSE\n  BEGIN\n    INSERT INTO t1 (x) VALUES (2);\n    IF @a = 99 BEGIN END ELSE SET @i = 7;\n  END\nEND\nGO\n"
+        );
+        let b = format!(
+            "CREATE PROCEDURE p(p_a int) LANGUAGE plpgsql AS $$\nDECLARE v_i int := 0;\nBEGIN\n  IF p_a > 0 THEN\n{tb}  ELSE\n    INSERT INTO t1 (x) VALUES (2);\n    IF p_a = 99 THEN ELSE v_i := 7; END IF;\n  END IF;\nEND;\n$$;\n"
+        );
+        let r = run_postgres(&a, &b);
+        assert_not_equal_on_the_write(&r, &format!("{n} conditions"));
+    }
+}
