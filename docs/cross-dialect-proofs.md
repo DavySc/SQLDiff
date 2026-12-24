@@ -611,8 +611,11 @@ short ASCII words (no blanks, so case-insensitive and blank-padded
 comparisons agree with the others), and opaque values that are only copied.
 Results it compares: the rows a DELETE or UPDATE leaves, the row an INSERT
 adds, the rows a query returns (TOP / LIMIT only with fewer qualifying rows),
-a returned value (a function's looked-up value, single row or none), and an
-OUT parameter that nothing reads or sets later. Anything else (joins,
+a returned value (a function's looked-up value, single row or none), and
+OUT parameters that nothing reads or sets later. `SELECT` setting several of
+them is compared only when exactly one row qualifies (with none, each keeps a
+value that need not be the same on both sides
+(`eval/builtins/2026-12-25-witness/`). Anything else (joins,
 subqueries next to a table, grouping, string ordering, casts to non-numbers,
 local variables, temporary tables) stays "unknown". Two-row worlds differ in
 every column and hold no NULL in the first row, so no unique key over those

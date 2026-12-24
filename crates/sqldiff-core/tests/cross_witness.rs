@@ -446,3 +446,116 @@ fn changes_that_compensate_each_other_have_no_witness() {
     );
     assert!(witness(&r).is_none(), "{:#?}", r.findings);
 }
+
+// ---- SELECT assigning several variables ---------------------------------
+
+/// A procedure that sets two OUT parameters from one row, as T-SQL writes
+/// it and as the converter writes it for PostgreSQL.
+fn ts_row(cond: &str) -> String {
+    format!(
+        "CREATE PROCEDURE dbo.p @Id int, @a int OUTPUT, @b int OUTPUT AS BEGIN
+         SELECT TOP 1 @a = item_id, @b = qty FROM dbo.item WHERE {cond}; END"
+    )
+}
+
+fn pg_row_as(params: &str, cond: &str, sets: &str, rest: &str) -> String {
+    format!(
+        "CREATE PROCEDURE p({params}) LANGUAGE plpgsql AS $$
+         BEGIN
+           DECLARE r record;
+           BEGIN
+             FOR r IN SELECT item_id AS c1, qty AS c2 FROM item WHERE {cond} LIMIT 1 LOOP
+               {sets}
+             END LOOP;
+           END;
+           {rest}
+         END; $$;"
+    )
+}
+
+const ROW_PARAMS: &str = "p_id integer, INOUT p_a integer, INOUT p_b integer";
+const ROW_SETS: &str = "p_a := r.c1; p_b := r.c2;";
+
+fn pg_row(cond: &str) -> String {
+    pg_row_as(ROW_PARAMS, cond, ROW_SETS, "")
+}
+
+#[test]
+fn several_assigned_variables() {
+    let w = different(&ts_row("flag = @Id"), T, &pg_row("flag <> p_id"), P);
+    assert!(w.contains("sets (a / p_a, b / p_b) to ("), "{w}");
+    assert!(
+        w.contains("item holds the rows") && w.contains("sets them to ("),
+        "{w}"
+    );
+    // Another column picks another row.
+    different(&ts_row("flag = @Id"), T, &pg_row("qty = p_id"), P);
+}
+
+#[test]
+fn several_assigned_variables_rewritten() {
+    for cond in ["p_id = flag", "(flag = p_id)", "NOT (flag <> p_id)"] {
+        no_witness(&ts_row("flag = @Id"), T, &pg_row(cond), P);
+    }
+    // With no row the targets keep what the caller passed on one side and
+    // may not on the other: these differ only there.
+    no_witness(
+        &ts_row("flag = @Id"),
+        T,
+        &pg_row("flag = p_id AND qty > 5"),
+        P,
+    );
+    // Several qualifying rows on one side only: which one is read is not
+    // decided.
+    no_witness(&ts_row("flag = @Id"), T, &pg_row("flag >= p_id"), P);
+    // Only with several qualifying rows.
+    no_witness(
+        &ts_row("flag = @Id ORDER BY qty"),
+        T,
+        &pg_row("flag = p_id ORDER BY qty DESC"),
+        P,
+    );
+}
+
+#[test]
+fn several_assigned_variables_give_up() {
+    let (a, b) = (ts_row("flag = @Id"), pg_row("flag <> p_id"));
+    // A target that is not an OUT parameter, on either side.
+    no_witness(&a.replace(" OUTPUT", ""), T, &b, P);
+    no_witness(&a, T, &b.replace("INOUT ", ""), P);
+    // Different targets.
+    no_witness(
+        "CREATE PROCEDURE dbo.p @Id int, @a int OUTPUT, @b int OUTPUT, @c int OUTPUT AS BEGIN
+         SELECT TOP 1 @a = item_id, @b = qty FROM dbo.item WHERE flag = @Id; END",
+        T,
+        &pg_row_as(
+            "p_id integer, INOUT p_a integer, INOUT p_b integer, INOUT p_c integer",
+            "flag <> p_id",
+            "p_a := r.c1; p_c := r.c2;",
+            "",
+        ),
+        P,
+    );
+    // A target another statement reads.
+    no_witness(
+        &a.replace(
+            "; END",
+            "; DELETE FROM dbo.item_price WHERE item_id = @a; END",
+        ),
+        T,
+        &pg_row_as(
+            ROW_PARAMS,
+            "flag <> p_id",
+            ROW_SETS,
+            "DELETE FROM item_price WHERE item_id = p_a;",
+        ),
+        P,
+    );
+    // An ORDER BY key that can fail.
+    no_witness(
+        &ts_row("flag = @Id ORDER BY 100 / qty"),
+        T,
+        &pg_row("flag <> p_id ORDER BY 100 / qty"),
+        P,
+    );
+}

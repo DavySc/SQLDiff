@@ -1,0 +1,13 @@
+CREATE TABLE
+INSERT 0 2
+CREATE PROCEDURE
+CREATE PROCEDURE
+CREATE PROCEDURE
+eq one row
+0|0
+ne one row
+1|1
+eq no row (INOUT, caller 7, 8)
+7|8
+eq no row (OUT mode)
+

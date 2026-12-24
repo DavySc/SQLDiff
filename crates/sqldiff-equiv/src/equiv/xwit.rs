@@ -7,7 +7,8 @@
 //! small database: one table of one or two rows plus the parameter values.
 //! A witness is an assignment under which both statements finish and their
 //! observable results differ: the rows a DELETE or UPDATE leaves, the row an
-//! INSERT adds, the rows a query returns or a returned value.
+//! INSERT adds, the rows a query returns, a returned value or the values the
+//! OUT parameters get.
 //!
 //! The terms are dialect-neutral: every place where the dialects behave
 //! differently is an explicit part of the term. The evaluator only models
@@ -356,6 +357,8 @@ enum What {
     Query,
     Return,
     Assign,
+    /// `SELECT` assigning several variables.
+    AssignRow,
 }
 
 /// The parts of a statement the evaluator runs.
@@ -371,8 +374,8 @@ struct Stmt<'t> {
     /// TOP / LIMIT: at most this many rows (the world keeps to fewer
     /// qualifying rows, so which ones are kept never matters).
     limit: Option<usize>,
-    /// Assigned variable.
-    target: Option<String>,
+    /// Assigned variables.
+    targets: Vec<String>,
 }
 
 /// A query over one table: `(q distinct items from where group having order page lock)`.
@@ -497,6 +500,22 @@ fn kv_list(set: Option<&Term>) -> R<Vec<(String, &Term)>> {
         .collect()
 }
 
+fn variable(t: &Term) -> R<String> {
+    t.is("sym")
+        .then(|| t.kid(0).and_then(Term::atom))
+        .flatten()
+        .map(str::to_string)
+        .ok_or_else(|| "assigned variable".into())
+}
+
+/// An ORDER BY key that cannot fail: a column, a parameter, a literal or a
+/// random value.
+fn plain_order_key(t: &Term) -> bool {
+    t.is("ord")
+        && t.kid(0)
+            .is_some_and(|k| matches!(k.head(), "col" | "sym" | "num" | "str" | "fresh"))
+}
+
 fn statement(t: &Term) -> R<Stmt<'_>> {
     let k = t.kids();
     let base = |what| Stmt {
@@ -507,7 +526,7 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         items: Vec::new(),
         distinct: false,
         limit: None,
-        target: None,
+        targets: Vec::new(),
     };
     match t.head() {
         "delete" if k.len() == 2 => Ok(Stmt {
@@ -544,10 +563,35 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         // Only an OUT parameter's value is seen by the caller (`search`
         // checks that nothing later reads or sets it).
         "assign" if k.len() == 2 && k[0].is("sym") => Ok(Stmt {
-            target: k[0].kid(0).and_then(Term::atom).map(str::to_string),
+            targets: vec![variable(&k[0])?],
             items: vec![&k[1]],
             ..base(What::Assign)
         }),
+        // `SELECT @a = x, @b = y FROM t …`: the same, for several OUT
+        // parameters set from one row.
+        "assign-row" if k.len() == 2 && k[0].is("targets") && k[1].is("scalar") => {
+            let t = k[1].kid(0).ok_or("assign-row shape")?;
+            let q = query(t, false)?;
+            // One row is read, so the order never picks it; a key that can
+            // fail (a division) could still stop the statement.
+            let order = &t.kids()[6];
+            if !order.is("order") || !order.kids().iter().all(plain_order_key) {
+                return Err("ORDER BY of an expression".into());
+            }
+            let targets = k[0].kids().iter().map(variable).collect::<R<Vec<_>>>()?;
+            if targets.len() != q.items.len() {
+                return Err("assign-row shape".into());
+            }
+            Ok(Stmt {
+                table: Some(q.table),
+                filter: Some(q.filter),
+                items: q.items,
+                distinct: q.distinct,
+                limit: q.limit,
+                targets,
+                ..base(What::AssignRow)
+            })
+        }
         h => Err(format!("`{h}` statements are not evaluated")),
     }
 }
@@ -808,6 +852,26 @@ impl World<'_> {
             What::Return | What::Assign => {
                 Ok(Obs::Value(self.value(s.items[0], &BTreeMap::new())?))
             }
+            What::AssignRow => {
+                let mut hits = Vec::new();
+                for r in rows {
+                    if keep(r)? {
+                        let mut t = Vec::new();
+                        for it in &s.items {
+                            t.push(self.value(it, r)?);
+                        }
+                        hits.push(t);
+                    }
+                }
+                // As for one variable: with no row each target keeps its
+                // earlier value, which is the caller's on T-SQL and need not
+                // be on the other side, and with several it depends on the
+                // order. Only exactly one row is compared.
+                match (hits.len(), hits.pop()) {
+                    (1, Some(t)) => Ok(Obs::Values(t)),
+                    _ => Err(Stop::Fail),
+                }
+            }
         }
     }
 }
@@ -823,6 +887,8 @@ enum Obs {
     /// The inserted row, by column.
     Row(Vec<(String, V)>),
     Value(V),
+    /// The values of the assigned variables, in target order.
+    Values(Vec<V>),
 }
 
 // ---- domains ------------------------------------------------------------
@@ -996,11 +1062,10 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
     if a.what != b.what {
         return Err("different kinds of statement".into());
     }
-    if a.what == What::Assign {
-        let t = a.target.clone().unwrap_or_default();
-        if b.target.as_deref() != Some(t.as_str()) {
-            return Err("different variables assigned".into());
-        }
+    if a.targets != b.targets {
+        return Err("different variables assigned".into());
+    }
+    for t in &a.targets {
         let out = |s: &Side| {
             t.strip_prefix('p')
                 .and_then(|i| i.parse::<usize>().ok())
@@ -1242,8 +1307,7 @@ fn describe(
     sa: &Side,
     sb: &Side,
 ) -> String {
-    let mut inputs = Vec::new();
-    for (i, v) in params {
+    let names = |i: usize| {
         let name = |s: &Side| {
             s.unit
                 .params
@@ -1252,8 +1316,15 @@ fn describe(
                 .unwrap_or_default()
         };
         let (na, nb) = (name(sa), name(sb));
-        let names = if na == nb { na } else { format!("{na} / {nb}") };
-        inputs.push(format!("parameter {i} ({names}) is {}", v.show()));
+        if na == nb {
+            na
+        } else {
+            format!("{na} / {nb}")
+        }
+    };
+    let mut inputs = Vec::new();
+    for (i, v) in params {
+        inputs.push(format!("parameter {i} ({}) is {}", names(*i), v.show()));
     }
     let table = s.table.clone().unwrap_or_default();
     if !rows.is_empty() {
@@ -1326,6 +1397,22 @@ fn describe(
                 show(x),
                 sb.name,
                 show(y)
+            )
+        }
+        (Obs::Values(x), Obs::Values(y)) => {
+            let targets: Vec<String> = s
+                .targets
+                .iter()
+                .filter_map(|t| t.strip_prefix('p')?.parse().ok())
+                .map(names)
+                .collect();
+            format!(
+                "{} sets ({}) to {} and {} sets them to {}",
+                sa.name,
+                targets.join(", "),
+                show_tuple(x),
+                sb.name,
+                show_tuple(y)
             )
         }
         (Obs::Value(x), Obs::Value(y)) => format!(
