@@ -6,7 +6,10 @@
 # - Behaviour-changing mutants must never come back equal.
 # - Meaning-preserving edits must never get an equiv.witness finding.
 #
-# Usage: xwmut.py SRC_ROOT CONV_DIR DIALECT_B SQLDIFF_BIN [PER_FILE]
+# Usage: xwmut.py SRC_ROOT CONV_DIR DIALECT_B SQLDIFF_BIN [PER_FILE [DETAIL_JSON]]
+#
+# DETAIL_JSON, when given, gets one record per mutant (file, edit, verdict
+# before and after, rule ids of the findings), for ranking what is missed.
 import sys, os, re, json, subprocess, tempfile, collections
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mutation"))
@@ -14,6 +17,8 @@ import sqltok  # noqa: E402
 
 src, conv, db, S = sys.argv[1:5]
 PER_FILE = int(sys.argv[5]) if len(sys.argv) > 5 else 3
+DETAIL = sys.argv[6] if len(sys.argv) > 6 else None
+detail = []
 rep = json.load(open(os.path.join(conv, "conversion-report.json")))["files"]
 
 
@@ -132,6 +137,8 @@ for f in rep:
             continue
         v = j["verdict"]
         res[(group, name, bv, v)] += 1
+        detail.append(dict(path=p, group=group, edit=name, nth=per[name], unmutated=bv, verdict=v,
+                           rules=sorted({x["rule"] for x in j["findings"]})))
         wit = [x for x in j["findings"] if x["rule"] == "equiv.witness"]
         if wit:
             witnessed[(group, name)] += 1
@@ -150,3 +157,5 @@ print(json.dumps(dict(
     witnessed={f"{g}:{k}": c for (g, k), c in sorted(witnessed.items())},
     false_equal=bad_equal,
     same_meaning_different=bad_witness), indent=1))
+if DETAIL:
+    json.dump(detail, open(DETAIL, "w"), indent=1)
