@@ -206,7 +206,7 @@ by position, must then receive the same value:
 | Value | Same when | Otherwise |
 |---|---|---|
 | Literals | Converted to the parameter type as each side does (strings as typed literals for dates, times, numbers, uuid; bit `0`/`1` against `FALSE`/`TRUE`), and the results are equal | different (`equiv.call-argument`); not compared where the conversion is not modelled: a string longer than the T-SQL parameter (SQL Server truncates it), more decimals than its scale (SQL Server rounds), `char` parameters (SQL Server pads), an integer for a boolean (PostgreSQL finds no procedure) |
-| Variables | The statement engine shows them to be the same variable, their declared types do not differ, and each passes to the parameter unchanged (T-SQL: no truncation, rounding or overflow; PostgreSQL: an implicit cast that keeps the value, no bigint into int); an OUTPUT variable must also take the result back unchanged, and on PostgreSQL be of the INOUT parameter's own type (length aside) | not compared |
+| Variables | The statement engine shows them to be the same variable, their declared types do not differ, and each passes to the parameter unchanged (T-SQL: no truncation, rounding or overflow; PostgreSQL: an implicit cast that keeps the value, no bigint into int); an OUTPUT variable must also take the result back unchanged (except a varying-length string into a shorter one of a compatible character set: SQL Server cuts it off, PostgreSQL raises, equal under `ASM-VARIABLE-LENGTH`), and on PostgreSQL be of the INOUT parameter's own type (length aside) | not compared |
 | NULL | NULL on both sides | not compared |
 
 Every proven call rests on `ASM-CALLEE-CONVERTED` (the procedure on side B is
