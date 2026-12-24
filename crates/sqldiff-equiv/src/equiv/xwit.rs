@@ -8,7 +8,8 @@
 //! A witness is an assignment under which both statements finish and their
 //! observable results differ: the rows a DELETE or UPDATE leaves, the row an
 //! INSERT adds, the rows a query returns, a returned value or the values the
-//! OUT parameters get.
+//! OUT parameters get. An `UPDATE … FROM OPENJSON` is run for one kind of
+//! document (`json_source`).
 //!
 //! The terms are dialect-neutral: every place where the dialects behave
 //! differently is an explicit part of the term. The evaluator only models
@@ -376,6 +377,11 @@ struct Stmt<'t> {
     limit: Option<usize>,
     /// Assigned variables.
     targets: Vec<String>,
+    /// The FROM list of an `UPDATE … FROM`.
+    from: Option<&'t Term>,
+    /// Columns assigned from the JSON document: their values are unknown,
+    /// so they are left out of what is compared (`json_source`).
+    unknown: BTreeSet<String>,
 }
 
 /// A query over one table: `(q distinct items from where group having order page lock)`.
@@ -527,6 +533,8 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         distinct: false,
         limit: None,
         targets: Vec::new(),
+        from: None,
+        unknown: BTreeSet::new(),
     };
     match t.head() {
         "delete" if k.len() == 2 => Ok(Stmt {
@@ -538,6 +546,14 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
             table: Some(table_atom(k.first())?),
             sets: kv_list(k.get(1))?,
             filter: Some(&k[2]),
+            ..base(What::Update)
+        }),
+        // Only over one OPENJSON source (`search` checks it).
+        "update-from" if k.len() == 4 => Ok(Stmt {
+            table: Some(table_atom(k.first())?),
+            sets: kv_list(k.get(1))?,
+            from: Some(&k[2]),
+            filter: Some(&k[3]),
             ..base(What::Update)
         }),
         "insert1" if k.len() == 2 => Ok(Stmt {
@@ -594,6 +610,115 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         }
         h => Err(format!("`{h}` statements are not evaluated")),
     }
+}
+
+// ---- UPDATE … FROM OPENJSON ----------------------------------------------
+
+/// The document parameter of an `UPDATE … FROM OPENJSON`.
+struct Json {
+    param: usize,
+    /// The properties the statement reads.
+    keys: Vec<String>,
+}
+
+fn unhex(s: &str) -> Option<String> {
+    let b = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(b).ok()
+}
+
+/// Admits a pair of `UPDATE t SET … FROM OPENJSON(@doc) WITH (…) WHERE …`
+/// and takes the columns assigned from the document out of the comparison.
+///
+/// The witness picks for `@doc` one JSON object that holds every property
+/// the statement reads, each with a non-null scalar in the plain form of its
+/// column's type (ASM-OPENJSON-VALUES). Such a document gives exactly one
+/// source row on both sides: OPENJSON reads an object as one row (only `{}`
+/// has none, and this object has a property), and the PostgreSQL form
+/// (`canon::pg_json_rows`, the only one lowered to `openjson`) passes an
+/// object other than `{}` to `jsonb_array_elements` wrapped in a one-element
+/// array. No path, lax or strict, fails or reads NULL, because every
+/// property is there, and no conversion fails, because each value is one of
+/// its type; two columns reading one property could ask two forms of it, so
+/// that is refused. Each row the filter keeps is then updated once.
+///
+/// What the assigned columns then hold is not computed: they are left out of
+/// the rows compared on both sides (two row sets that differ without them
+/// differ with them). That they accept the document's values is part of
+/// ASM-WITNESS-DATA. So a value read from the document must be the bare
+/// source column, the same on both sides, and the document may reach the
+/// statement only through this one source.
+fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<Option<Json>> {
+    let Some(from) = a.from else {
+        return Ok(None);
+    };
+    // One term for both sides, so one source, columns and paths.
+    if b.from != Some(from) {
+        return Err("different FROM lists".into());
+    }
+    let [source] = from.kids() else {
+        return Err("FROM of several sources".into());
+    };
+    let [table, src, cols] = source.kids() else {
+        return Err("FROM of other than OPENJSON".into());
+    };
+    if !source.is("openjson") {
+        return Err("FROM of other than OPENJSON".into());
+    }
+    let table = table.atom().ok_or("OPENJSON name")?;
+    let param = variable(src)?
+        .strip_prefix('p')
+        .and_then(|i| i.parse::<usize>().ok())
+        .filter(|i| *i > 0)
+        .ok_or("OPENJSON of something other than a parameter")?;
+    let mut keys = Vec::new();
+    for c in cols.kids() {
+        let key = c
+            .kid(1)
+            .and_then(Term::atom)
+            .and_then(|k| k.strip_prefix("key:"))
+            .and_then(unhex)
+            .ok_or("OPENJSON column")?;
+        if keys.contains(&key) {
+            return Err("two OPENJSON columns read one property".into());
+        }
+        keys.push(key);
+    }
+    if [&*a, &*b].iter().any(|s| {
+        s.filter.is_some_and(|f| f.any(&|x| x == src))
+            || s.sets.iter().any(|(_, v)| v.any(&|x| x == src))
+    }) {
+        return Err("the JSON document is used elsewhere in the statement".into());
+    }
+    // Room for the braces, names and short values of the object.
+    let room: usize = 2 + keys.iter().map(|k| k.len() + 16).sum::<usize>();
+    for side in sides {
+        let ty = side.unit.params.get(param - 1).and_then(|p| p.ty);
+        if !ty.is_some_and(|t| t.is_string() && t.len.map_or(true, |l| l as usize >= room)) {
+            return Err("the JSON parameter may not hold the document".into());
+        }
+    }
+    if a.sets.iter().map(|x| &x.0).ne(b.sets.iter().map(|x| &x.0)) {
+        return Err("different updated columns".into());
+    }
+    let reads = |v: &Term| v.any(&|x| x.is("col") && x.kid(0).and_then(Term::atom) == Some(table));
+    for ((col, x), (_, y)) in a.sets.iter().zip(&b.sets) {
+        if !reads(x) && !reads(y) {
+            continue;
+        }
+        if x != y || !x.is("col") {
+            return Err(format!("{col} is computed from the JSON document"));
+        }
+        a.unknown.insert(col.clone());
+    }
+    b.unknown = a.unknown.clone();
+    for s in [a, b] {
+        let unknown = &s.unknown;
+        s.sets.retain(|(c, _)| !unknown.contains(c));
+    }
+    Ok(Some(Json { param, keys }))
 }
 
 // ---- evaluation ---------------------------------------------------------
@@ -815,6 +940,7 @@ impl World<'_> {
                             n.insert(c.clone(), self.value(v, r)?);
                         }
                     }
+                    n.retain(|c, _| !s.unknown.contains(c));
                     out.push(tuple(&n));
                 }
                 out.sort();
@@ -1010,7 +1136,7 @@ fn domain(need: &Need, s: &Slot, kind: Kind, tys: &[Option<Ty>; 2], nullable: bo
 /// make the chosen rows unreachable, writes after it could undo or repeat
 /// the difference) or assigns a parameter it reads, and every other
 /// statement was lowered.
-fn isolated(need: &Need, others: [&[&Term]; 2]) -> R<()> {
+fn isolated(need: &Need, document: Option<&Json>, others: [&[&Term]; 2]) -> R<()> {
     let table = need.table.as_deref();
     let params: Vec<String> = need
         .kinds
@@ -1019,6 +1145,7 @@ fn isolated(need: &Need, others: [&[&Term]; 2]) -> R<()> {
             Slot::Param(i) => Some(format!("p{i}")),
             Slot::Col(_) => None,
         })
+        .chain(document.map(|j| format!("p{}", j.param)))
         .collect();
     for t in others.iter().flat_map(|l| l.iter()) {
         if t.is("raw") {
@@ -1057,9 +1184,9 @@ const MAX_WORLDS: usize = 400_000;
 /// `others` holds every other statement of each routine; the caller only
 /// searches when all of them are proven equal to their counterparts.
 pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -> R<Found> {
-    let a = statement(x)?;
-    let b = statement(y)?;
-    if a.what != b.what {
+    let mut a = statement(x)?;
+    let mut b = statement(y)?;
+    if a.what != b.what || a.from.is_some() != b.from.is_some() {
         return Err("different kinds of statement".into());
     }
     if a.targets != b.targets {
@@ -1097,6 +1224,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
     if a.items.len() != b.items.len() {
         return Err("different number of result columns".into());
     }
+    let json = json_source(&mut a, &mut b, [sa, sb])?;
     let mut need = Need {
         table: a.table.clone(),
         scalar_ok: a.table.is_none(),
@@ -1122,7 +1250,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         }
     }
     need.propagate()?;
-    isolated(&need, others)?;
+    isolated(&need, json.as_ref(), others)?;
     let sides = [sa, sb];
     let table = need.table.clone();
     let mut params: Vec<(usize, Vec<V>)> = Vec::new();
@@ -1187,7 +1315,18 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         }
         let mut idx = vec![0usize; doms.len()];
         loop {
-            if let Some(f) = try_world(&a, &b, &params, cols, nrows, &doms, &idx, sa, sb)? {
+            if let Some(f) = try_world(
+                &a,
+                &b,
+                json.as_ref(),
+                &params,
+                cols,
+                nrows,
+                &doms,
+                &idx,
+                sa,
+                sb,
+            )? {
                 let mut assumptions = Vec::new();
                 if reads_rows || a.what == What::Insert {
                     assumptions.push(witness_data());
@@ -1222,6 +1361,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
 fn try_world(
     a: &Stmt,
     b: &Stmt,
+    json: Option<&Json>,
     params: &[(usize, Vec<V>)],
     cols: &[(String, Vec<V>)],
     nrows: usize,
@@ -1267,7 +1407,7 @@ fn try_world(
     if oa == ob {
         return Ok(None);
     }
-    Ok(Some(describe(a, &pv, cols, &rows, &oa, &ob, sa, sb)))
+    Ok(Some(describe(a, json, &pv, cols, &rows, &oa, &ob, sa, sb)))
 }
 
 // ---- the witness in words ---------------------------------------------------
@@ -1299,6 +1439,7 @@ fn show_rows(rows: &[Vec<V>]) -> String {
 #[allow(clippy::too_many_arguments)]
 fn describe(
     s: &Stmt,
+    json: Option<&Json>,
     params: &BTreeMap<usize, V>,
     cols: &[(String, Vec<V>)],
     rows: &[BTreeMap<String, V>],
@@ -1326,6 +1467,14 @@ fn describe(
     for (i, v) in params {
         inputs.push(format!("parameter {i} ({}) is {}", names(*i), v.show()));
     }
+    if let Some(j) = json {
+        inputs.push(format!(
+            "parameter {} ({}) is one JSON object that holds every property the statement reads ({}), each with a non-null value of the type the statement reads it as",
+            j.param,
+            names(j.param),
+            j.keys.join(", ")
+        ));
+    }
     let table = s.table.clone().unwrap_or_default();
     if !rows.is_empty() {
         let shown: Vec<String> = rows.iter().map(show_row).collect();
@@ -1344,7 +1493,11 @@ fn describe(
     } else {
         format!("When {}, ", inputs.join(" and "))
     };
-    let col_names: Vec<&str> = cols.iter().map(|c| c.0.as_str()).collect();
+    let col_names: Vec<&str> = cols
+        .iter()
+        .map(|c| c.0.as_str())
+        .filter(|c| !s.unknown.contains(*c))
+        .collect();
     let effect = match (oa, ob) {
         (Obs::Rows(x), Obs::Rows(y)) if s.what == What::Delete => {
             let gone = |left: &Vec<Vec<V>>| rows.len() - left.len();

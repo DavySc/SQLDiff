@@ -1,0 +1,17 @@
+ |item_id|name|qty
+-|-------|----|---
+eq|0|a|2
+ |item_id|name|qty
+-|-------|----|---
+ne|0|z|1
+ | | | | | | | | 
+-|-|-|-|-|-|-|-|-
+lax|1|a|a|0|0|.000|2020-01-01|1
+ | | | | 
+-|-|-|-|-
+strict|1|a|0|2020-01-01
+ | 
+-|-
+empty object|0
+Msg 245, Level 16, State 1, Server fb67f5ffabbd, Line 2
+Conversion failed when converting the nvarchar value 'x' to data type int.

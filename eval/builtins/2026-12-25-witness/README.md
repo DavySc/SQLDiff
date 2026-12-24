@@ -9,3 +9,6 @@ PostgreSQL 18.7. `ms-*.sql` ran with `sqlcmd -I -W -s'|'`, `pg-*.sql` with
   With none, SQL Server leaves the caller's values, and so does a PostgreSQL
   `INOUT` parameter, but an `OUT` parameter is NULL: the search claims nothing
   from a world without exactly one row.
+- `openjson`: an object that holds every property gives one source row on both
+  sides, with lax and strict paths and every column type the term admits; `{}`
+  gives none. One property read as two types can fail both statements.

@@ -614,7 +614,10 @@ adds, the rows a query returns (TOP / LIMIT only with fewer qualifying rows),
 a returned value (a function's looked-up value, single row or none), and
 OUT parameters that nothing reads or sets later. `SELECT` setting several of
 them is compared only when exactly one row qualifies (with none, each keeps a
-value that need not be the same on both sides
+value that need not be the same on both sides). `UPDATE … FROM OPENJSON` of
+one document parameter is run for one kind of document, an object holding
+every property the statement reads, which gives one source row on both sides;
+the columns set from it are left out of what is compared
 (`eval/builtins/2026-12-25-witness/`). Anything else (joins,
 subqueries next to a table, grouping, string ordering, casts to non-numbers,
 local variables, temporary tables) stays "unknown". Two-row worlds differ in
