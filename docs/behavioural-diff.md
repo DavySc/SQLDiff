@@ -75,7 +75,7 @@ statements went from 41 s to 1.4 s with an identical report.
 | `error.contract` | semantic | The caller sees different endings: return code, normal return or SQLSTATE |
 | `concurrency.split-statement` | concurrency | One statement on one side is several on the other, each reading the source at its own time |
 | `assumption.contradiction` | transactional | A declared fact contradicts the object's own source |
-| `equiv.budget` | transactional | A step or path budget cut the exploration before this statement, so its behaviour was not run; the statement is not proven. The step budget counts CFG nodes, several per statement, so in a procedure it cuts at roughly the 1000th statement of 4000 steps (the budget stays fixed until state merging lands) |
+| `equiv.budget` | transactional | A budget cut the behaviour model before it had compared this statement, so the statement is not proven. After a step or path budget cut, only statements the model has something to compare for carry it: writes (durable or temporary), reads of temporary objects, transaction statements, `RETURN`, raises, calls and unparsed text. A plain `SET`, `PRINT` or `DECLARE` does not: no rule anchors a finding on it and no fault is injected there, so the model says the same about it (nothing) whether or not a path reached it, and it rests on statement-level equivalence. After a work cap or comparison budget, every statement of the routine carries it. The step budget counts CFG nodes, several per statement, so in a procedure it cuts at roughly the 1000th statement of 4000 steps (the budget stays fixed until state merging lands) |
 
 `txn.caller-continuation` needs the continuing side to run at least one more
 statement. A routine whose only statement fails reports an error either way, so

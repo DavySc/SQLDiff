@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use sqldiff_syntax::{ast, Dialect, SyntaxNode};
 
-use super::cfg::{Cfg, Effect, NodeId};
+use super::cfg::{Action, Cfg, Effect, NodeId, Stmt};
 use super::delta::{scan_differing, KeyProbe};
 use super::interp::{
     Effects, Exit, Explorer, Fate, Fault, KeyUniverse, Outcome, Routed, Scenario, TempState,
@@ -882,6 +882,22 @@ fn spelling(
         out.push(local.map_or(w.clone(), str::to_string));
     }
     out
+}
+
+/// Whether the behaviour model has something to compare for statement `s`:
+/// it writes (durable or temporary), reads a temporary object, or acts on
+/// the transaction or the control flow.
+///
+/// No rule of the model anchors a finding on any other statement. [`diff`]
+/// anchors on write keys, the caller's work, `exit`, the faulted write and
+/// temporary reads; [`Collector::faults`] injects faults only at writes both
+/// sides perform. So a plain `SET`, `PRINT` or `DECLARE` gets the same from
+/// the model whether a path reached it or a step or path budget cut the path
+/// first: nothing. Its unit rests on statement-level equivalence.
+///
+/// A rule that anchors on other statements, or faults them, must widen this.
+fn compared_by_model(s: &Stmt) -> bool {
+    !s.effects.is_empty() || !s.temp_reads.is_empty() || s.action != Action::None
 }
 
 /// [`ReadPairing::unpaired`] for one pair of outcomes and a read (key, table).
@@ -2740,11 +2756,17 @@ impl<'x, 'a> Collector<'x, 'a> {
         }
     }
 
-    /// One unknown finding (`equiv.budget`) on every statement a budget kept
-    /// the exploration from running: each statement a cut path could still
-    /// have run, in any scenario. Without it a statement past the budget is
-    /// absent from every outcome, nothing is compared there, and its unit
-    /// reads as "under assumptions".
+    /// One unknown finding (`equiv.budget`) on the statements a budget kept
+    /// the exploration from comparing: statements a cut path could still
+    /// have run, in any scenario. Without it such a statement is absent from
+    /// outcomes, nothing is compared there, and its unit reads as "under
+    /// assumptions".
+    ///
+    /// After a cut by the explorer's own step or path budget, only the
+    /// statements the model has something to compare for are reported (see
+    /// [`compared_by_model`]). After a cut by a work cap or a comparison
+    /// budget (`cap_hit`), every statement is: the routine's entry is a cut
+    /// then, and pairs of outcomes were left uncompared anywhere in it.
     fn budget_findings(&mut self) {
         for on_a in [true, false] {
             let (side, cuts) = if on_a {
@@ -2756,11 +2778,17 @@ impl<'x, 'a> Collector<'x, 'a> {
                 continue;
             }
             let from: Vec<NodeId> = cuts.iter().copied().collect();
+            let capped = self.cap_hit.borrow().is_some();
             let mut nodes: Vec<&SyntaxNode> = side
                 .cfg
                 .reachable_from(&from)
                 .into_iter()
-                .filter(|&i| side.cfg.node(i).stmt().is_some())
+                .filter(|&i| {
+                    side.cfg
+                        .node(i)
+                        .stmt()
+                        .is_some_and(|s| capped || compared_by_model(s))
+                })
                 .filter_map(|i| side.cfg.node(i).syntax.as_ref())
                 .collect();
             nodes.sort_by_key(|n| n.text_range().start());

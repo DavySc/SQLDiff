@@ -1,6 +1,8 @@
 //! The behaviour model analyses every routine of a file, not the first only
 //! (design review of incremental large conversions, finding 0).
 
+use std::collections::BTreeSet;
+
 use sqldiff_core::{diff, Artifact, Dialect, Options, Report, Verdict};
 
 const FIRST: &str = "CREATE PROCEDURE dbo.first_one @Item int AS
@@ -129,33 +131,95 @@ fn routines_meet_by_name_when_their_order_differs() {
     );
 }
 
-/// A routine of more statements than the step budget: the statements past
-/// it are not compared, and say so one by one.
-#[test]
-fn statements_past_the_step_budget_are_not_proven() {
-    let body: String = (0..4300).map(|_| "  SET @i = @i + 1;\n").collect();
-    let proc =
-        format!("CREATE PROCEDURE dbo.long_one AS\nBEGIN\n  DECLARE @i int = 0;\n{body}END\nGO\n");
-    let r = run(&proc, &proc);
-    let budget: Vec<_> = r
-        .findings
+/// A routine of `filler` plain `SET` statements and then `tail`.
+fn long_proc(filler: usize, tail: &[&str]) -> String {
+    let body: String = (0..filler).map(|_| "  SET @i = @i + 1;\n").collect();
+    let tail: String = tail.iter().map(|s| format!("  {s}\n")).collect();
+    format!("CREATE PROCEDURE dbo.long_one AS\nBEGIN\n  DECLARE @i int = 0;\n{body}{tail}END\nGO\n")
+}
+
+/// The side A start lines of the `equiv.budget` findings, all unknown.
+fn budget_lines(r: &Report) -> BTreeSet<usize> {
+    r.findings
         .iter()
         .filter(|f| f.rule == "equiv.budget")
-        .collect();
-    assert!(!budget.is_empty(), "no equiv.budget finding");
-    assert!(budget.iter().all(|f| f.verdict == Verdict::Unknown));
-    // The first statements ran; the last did not.
-    let lines: Vec<usize> = budget
-        .iter()
+        .inspect(|f| assert_eq!(f.verdict, Verdict::Unknown, "{f:#?}"))
         .filter_map(|f| f.a.as_ref().map(|l| l.start_line))
-        .collect();
-    assert!(
-        lines.contains(&(4300 + 3)),
-        "last statement missing: {lines:?}"
-    );
-    assert!(!lines.contains(&5), "first statements wrongly flagged");
-    assert_ne!(r.verdict(), Verdict::EqualUnderAssumptions);
+        .collect()
+}
+
+/// A routine of more statements than the step budget: past it, the
+/// statements the behaviour model compares are not proven, one by one; a
+/// plain `SET` or `PRINT`, about which it says nothing either way, carries no
+/// finding.
+#[test]
+fn statements_past_the_step_budget_are_not_proven() {
+    // (statement, whether the model compares it)
+    let tail = [
+        ("SET @i = @i + 1;", false),
+        ("PRINT 'x';", false),
+        ("INSERT INTO dbo.t (x) VALUES (1);", true),
+        ("UPDATE dbo.t SET x = 2;", true),
+        ("UPDATE #tmp SET x = 2;", true),
+        ("SELECT @i = x FROM #tmp;", true),
+        ("EXEC dbo.other;", true),
+        ("COMMIT;", true),
+        ("ROLLBACK;", true),
+        ("THROW 50000, 'no', 1;", true),
+        ("RAISERROR('no', 16, 1);", true),
+        ("RETURN 1;", true),
+    ];
+    let filler = 4300;
+    let proc = long_proc(filler, &tail.map(|t| t.0));
+    let r = run(&proc, &proc);
+    let lines = budget_lines(&r);
+    // `CREATE`, `AS BEGIN`, `DECLARE`, then the filler.
+    let first_tail = filler + 4;
+    for (i, (stmt, compared)) in tail.iter().enumerate() {
+        assert_eq!(
+            lines.contains(&(first_tail + i)),
+            *compared,
+            "{stmt}: {lines:?}"
+        );
+    }
+    // Nothing of the filler, on either side of the cut.
+    assert!(lines.iter().all(|&l| l >= first_tail), "{lines:?}");
+    assert!(!matches!(
+        r.verdict(),
+        Verdict::Equal | Verdict::EqualUnderAssumptions
+    ));
     // A short routine has none.
     let short = run(SECOND, SECOND);
     assert!(!short.findings.iter().any(|f| f.rule == "equiv.budget"));
+}
+
+/// The path budget cuts like the step budget: in a branch it dropped, and
+/// after it, a write is not proven and a plain `SET` carries no finding. Both
+/// sides have the conditions, so their paths are not joined.
+#[test]
+fn statements_the_path_budget_dropped_are_not_proven() {
+    let ifs: String = (0..10)
+        .map(|i| {
+            format!(
+                "  IF @i = {i}\n  BEGIN\n    SET @i = @i + 1;\n    INSERT INTO dbo.t (x) VALUES ({i});\n  END\n"
+            )
+        })
+        .collect();
+    let proc =
+        format!("CREATE PROCEDURE dbo.wide AS\nBEGIN\n  DECLARE @i int = 0;\n{ifs}END\nGO\n");
+    let r = run(&proc, &proc);
+    let lines = budget_lines(&r);
+    let at = |word: &str| -> Vec<usize> {
+        proc.lines()
+            .enumerate()
+            .filter(|(_, l)| l.trim_start().starts_with(word))
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    assert!(at("INSERT").iter().any(|l| lines.contains(l)), "{lines:?}");
+    assert!(!at("SET").iter().any(|l| lines.contains(l)), "{lines:?}");
+    assert!(!matches!(
+        r.verdict(),
+        Verdict::Equal | Verdict::EqualUnderAssumptions
+    ));
 }
