@@ -712,3 +712,79 @@ fn a_column_read_in_a_call_argument_is_not_compared() {
         "the value `( SELECT MAX ( Mix ) FROM M )` is not compared",
     );
 }
+
+/// An OUTPUT value copied back into a shorter string variable: SQL Server
+/// cuts it off, PostgreSQL raises; equal only under ASM-VARIABLE-LENGTH.
+#[test]
+fn output_into_a_shorter_string_variable() {
+    let t = |ty: &str| {
+        format!("CREATE PROCEDURE dbo.Caller @n nvarchar(50)\nAS\nBEGIN\n    DECLARE @s {ty};\n    EXEC dbo.Fetch 1, @s OUTPUT;\nEND;")
+    };
+    let p = |ty: &str| {
+        format!("CREATE PROCEDURE Caller(p_n varchar(50))\nLANGUAGE plpgsql\nAS $$\nDECLARE\n  v_s {ty};\nBEGIN\n  CALL Fetch(1, v_s);\nEND;\n$$;")
+    };
+    // Fetch's Name is OUT in the PostgreSQL catalog; use INOUT here.
+    let cat_p = CAT_P.replace(
+        "CREATE PROCEDURE Fetch(p_id integer, OUT p_name varchar(50))",
+        "CREATE PROCEDURE Fetch(p_id integer, INOUT p_name varchar(50))",
+    );
+    let o = opts(CAT_T, &cat_p);
+    // Into nvarchar, from the nvarchar(50) parameter; varchar into varchar.
+    let narrow_t = CAT_T.replace("@Name nvarchar(50) OUTPUT", "@Name varchar(50) OUTPUT");
+    let narrow = opts(&narrow_t, &cat_p);
+    for (ty, o) in [("nvarchar(30)", &o), ("varchar(30)", &narrow)] {
+        let r = run_with(&t(ty), &p("varchar(30)"), o);
+        assert!(
+            !r.unknown_reasons.iter().any(|x| x.contains("call")),
+            "{ty}: {:?}",
+            r.unknown_reasons
+        );
+        assert!(
+            !r.findings.iter().any(|f| f.verdict == Verdict::Different),
+            "{ty}: {:#?}",
+            r.findings
+        );
+        assert!(asms(&r).contains(&"ASM-VARIABLE-LENGTH"), "{:?}", asms(&r));
+    }
+    // A local passed to EXEC is written there, so its declaration takes the
+    // assumption anyway. A routine parameter has no such pairing: here only
+    // the call's copy-back asks for it, and not at the same width.
+    let by_param = |n: u32| {
+        run_with(
+            &format!("CREATE PROCEDURE dbo.Caller @s nvarchar({n})\nAS\nBEGIN\n    EXEC dbo.Fetch 1, @s OUTPUT;\nEND;"),
+            &format!("CREATE PROCEDURE Caller(p_s varchar({n}))\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  CALL Fetch(1, p_s);\nEND;\n$$;"),
+            &o,
+        )
+    };
+    for (n, needs) in [(30, true), (50, false)] {
+        let r = by_param(n);
+        assert!(
+            !r.unknown_reasons.iter().any(|x| x.contains("call")),
+            "{n}: {:?}",
+            r.unknown_reasons
+        );
+        assert_eq!(
+            asms(&r).contains(&"ASM-VARIABLE-LENGTH"),
+            needs,
+            "{n}: {:?}",
+            asms(&r)
+        );
+    }
+    // A non-national variable cannot hold what nvarchar holds: not this.
+    unknown_with(&t("varchar(30)"), &p("varchar(30)"), &o, "copy back");
+    // A fixed-length variable is not passed to the parameter unchanged.
+    for ty in ["nchar(30)", "char(30)"] {
+        unknown_with(&t(ty), &p("char(30)"), &o, "does not pass unchanged");
+    }
+    // A number too wide for the variable is not cut off like a string: not
+    // this assumption.
+    let int_t = CAT_T.replace("@Name nvarchar(50) OUTPUT", "@Name int OUTPUT");
+    let int_p = cat_p.replace("INOUT p_name varchar(50)", "INOUT p_name integer");
+    let int_p = int_p.replace("p_name := 'x'", "p_name := 1");
+    unknown_with(
+        &t("smallint"),
+        &p("smallint"),
+        &opts(&int_t, &int_p),
+        "copy back",
+    );
+}

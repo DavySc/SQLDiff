@@ -31,6 +31,9 @@
 //!   result back, truncating it to the variable's type. A PostgreSQL INOUT
 //!   parameter receives the value; an OUT parameter does not (it starts
 //!   NULL); the copy back into a shorter varchar variable fails.
+//!   Such a call is compared under `ASM-VARIABLE-LENGTH` (the value fits
+//!   the T-SQL variable), for a varying-length string copied into a shorter
+//!   one of a compatible character set only.
 //! - After the first `@name = value` argument T-SQL accepts only named
 //!   ones; an unknown name fails the call.
 
@@ -1603,6 +1606,29 @@ fn unread_scratch(u: &Unit, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a value of the varying-length string type `p` can be longer than
+/// the bounded varying-length string variable type `v` it is copied into, and
+/// the length is the only difference that loses anything: a national `p`
+/// into a non-national `v` is not this, nor is a fixed-length type on either
+/// side.
+fn narrower_string(p: &Ty, v: &Ty) -> bool {
+    match (p, v) {
+        (
+            Ty::Str {
+                fixed: false,
+                national: n1,
+                len: l1,
+            },
+            Ty::Str {
+                fixed: false,
+                national: n2,
+                len: Some(b),
+            },
+        ) => (*n2 || !*n1) && l1.map_or(true, |a| a > *b),
+        _ => false,
+    }
+}
+
 /// A PostgreSQL value of type `v` passes to a parameter of type `p`
 /// unchanged: an implicit cast that keeps the value (the parameter's own
 /// length, precision and scale are ignored).
@@ -1789,6 +1815,11 @@ fn calls_without_arguments(x: &Call, t: &Side, y: &Call, p: &Side) -> R<Verdict>
     ]))
 }
 
+/// Whether an `EXEC` and a `CALL` pass the same values to the same procedure
+/// and get the same values back. Against Db2 for i only a call without
+/// arguments is compared. An OUTPUT value must copy back into the variable
+/// unchanged, except a varying-length string into a shorter one
+/// ([`narrower_string`]), which is equal under `ASM-VARIABLE-LENGTH`.
 fn calls(x: &Call, t: &Side, y: &Call, p: &Side) -> R<Verdict> {
     if p.d == Dialect::Db2i {
         return calls_without_arguments(x, t, y, p);
@@ -1946,7 +1977,18 @@ fn calls(x: &Call, t: &Side, y: &Call, p: &Side) -> R<Verdict> {
                         "{what}: the variable's type does not pass unchanged to the parameter's"
                     ));
                 }
-                if out && (!fits_tsql(&ty_t, &vty_t) || !fits_pg(&ty_p, &vty_p)) {
+                // A string longer than the variable it is copied back into:
+                // SQL Server cuts it off, PostgreSQL raises. Strings assigned
+                // to a variable fit it (ASM-VARIABLE-LENGTH), the OUTPUT
+                // copy-back being such an assignment.
+                let cut_off = out
+                    && !fits_tsql(&ty_t, &vty_t)
+                    && narrower_string(&ty_t, &vty_t)
+                    && fits_pg(&ty_p, &vty_p);
+                if cut_off {
+                    asms.push(asm::make(super::script::VARIABLE_LENGTH));
+                }
+                if out && !cut_off && (!fits_tsql(&ty_t, &vty_t) || !fits_pg(&ty_p, &vty_p)) {
                     return Err(format!(
                         "{what}: the OUTPUT value does not copy back unchanged into the variable"
                     ));
@@ -2095,4 +2137,40 @@ pub fn dynamic_args(
         types.push(decl_p);
     }
     Ok((asms, types))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bounds of the copy-back ASM-VARIABLE-LENGTH covers: only a
+    /// varying-length string into a shorter one of a compatible character set.
+    #[test]
+    fn only_a_shorter_varying_string_is_narrower() {
+        let s = |fixed, national, len| Ty::Str {
+            fixed,
+            national,
+            len,
+        };
+        let v = s(false, false, Some(30));
+        let nv = s(false, true, Some(30));
+        assert!(narrower_string(&s(false, false, Some(50)), &v));
+        assert!(narrower_string(&s(false, false, None), &v));
+        assert!(narrower_string(&s(false, true, Some(50)), &nv));
+        assert!(narrower_string(&s(false, false, Some(50)), &nv));
+        // Not longer, or the variable has no bound.
+        assert!(!narrower_string(&s(false, false, Some(30)), &v));
+        assert!(!narrower_string(
+            &s(false, false, Some(50)),
+            &s(false, false, None)
+        ));
+        // Another character set, fixed length, or no string at all.
+        assert!(!narrower_string(&s(false, true, Some(50)), &v));
+        assert!(!narrower_string(&s(true, false, Some(50)), &v));
+        assert!(!narrower_string(
+            &s(false, false, Some(50)),
+            &s(true, false, Some(30))
+        ));
+        assert!(!narrower_string(&Ty::Int(32), &Ty::Int(16)));
+    }
 }
