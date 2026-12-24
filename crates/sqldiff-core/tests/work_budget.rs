@@ -80,3 +80,40 @@ fn the_same_input_stops_at_the_same_place() {
     };
     assert_eq!(key(&a), key(&b));
 }
+
+/// A work cap or comparison budget leaves pairs uncompared anywhere in the
+/// routine, so every statement is flagged, also a plain one that a step or
+/// path budget cut would not flag.
+#[test]
+fn a_routine_over_a_budget_flags_plain_statements_too() {
+    let proc = "CREATE PROCEDURE dbo.plain AS
+BEGIN
+  DECLARE @i int = 0;
+  SET @i = @i + 1;
+  PRINT 'x';
+  INSERT INTO dbo.t (x) VALUES (@i);
+END
+GO
+";
+    let comparisons = Options {
+        work_budgets: Some((0, u64::MAX)),
+        ..Options::default()
+    };
+    let work = Options {
+        work_caps: Some((0, u64::MAX)),
+        ..Options::default()
+    };
+    for opts in [comparisons, work] {
+        let side = Artifact::new("a.sql", Dialect::Tsql, proc.to_string());
+        let r = diff(&side, &side, &opts);
+        let lines: Vec<usize> = r
+            .findings
+            .iter()
+            .filter(|f| f.rule == "equiv.budget")
+            .filter_map(|f| f.a.as_ref().map(|l| l.start_line))
+            .collect();
+        for plain in [4, 5] {
+            assert!(lines.contains(&plain), "line {plain}: {lines:?}");
+        }
+    }
+}

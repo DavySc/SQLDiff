@@ -17,7 +17,9 @@ use sqldiff_syntax::Dialect;
 
 use crate::classify::StmtKind;
 
-use super::cfg::{Action, Cfg, Edge, NodeId, Op, RoutineKind, ScopeId, ScopeKind, Test, EXIT_OK};
+use super::cfg::{
+    Action, Cfg, Edge, NodeId, Op, RoutineKind, ScopeId, ScopeKind, Test, EXIT_ERR, EXIT_OK,
+};
 use super::delta::fate_code;
 pub use super::delta::{BeforeFault, Effects, KeySet, Trace};
 use super::profile::{Context, ErrorKind, Profile, Situation, Status, TxnEffect};
@@ -1876,7 +1878,9 @@ impl Interp<'_> {
         }
         st.steps += 1;
         sqldiff_model::work::spend(sqldiff_model::work::Site::ExplorerSteps, 1);
-        if st.steps > MAX_STEPS {
+        // A path at an exit node has nothing left to run: cutting it there
+        // would record a raised error as a normal end.
+        if st.steps > MAX_STEPS && node != EXIT_OK && node != EXIT_ERR {
             st.imprecise.push(STEP_CUT.into());
             st.cut.push(node);
             m.outs.push(self.finish(Exit::Normal, *st));
@@ -2821,7 +2825,7 @@ impl Interp<'_> {
                 .push(format!("no profile row for {kind:?}").into());
             st.raising = Some(kind);
             st.scopes.clear();
-            return Step::Go(super::cfg::EXIT_ERR, st);
+            return Step::Go(EXIT_ERR, st);
         };
         self.row(&mut st, &rule.id, rule.fact.as_deref(), rule.status);
         if kind == ErrorKind::NotFound {
@@ -2910,7 +2914,7 @@ impl Interp<'_> {
                         }
                         self.apply_txn(&mut st, rule.transaction, None);
                         st.raising = Some(kind);
-                        Step::Go(super::cfg::EXIT_ERR, st)
+                        Step::Go(EXIT_ERR, st)
                     }
                 }
             }
