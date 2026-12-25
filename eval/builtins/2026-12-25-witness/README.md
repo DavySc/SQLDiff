@@ -41,3 +41,16 @@ value, or NULL. Same servers as above.
   `col = lit` is never true: `.999999` in `datetime` and `timestamp(3)`, a
   seconds part in `smalldatetime`, a fraction in `datetime2(0)` and
   `timestamp(0)`.
+
+## Bit and boolean columns (`bit`)
+
+`equiv::xwit` gives a T-SQL `bit` column that is a PostgreSQL `boolean` the
+values 0 / false, 1 / true and, when nullable, NULL, where both statements only
+compare it with 0 or 1 or test it for NULL. Same servers as above.
+
+- `b = 0`, `b <> 0`, `b = 1`, `b <> 1` and `NOT b = 0` on the bit select the
+  rows that `b = FALSE`, `b <> FALSE`, `b = TRUE`, `b <> TRUE` (or `NOT b`,
+  `b`, `NOT b = FALSE`) select on the boolean, and none of them selects the
+  NULL row.
+- Refused: another number. `b = 2` selects no row on SQL Server (the bit is
+  compared as int) and is an error in PostgreSQL.

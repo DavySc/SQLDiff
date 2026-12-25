@@ -1,0 +1,15 @@
+18.7 (Debian 18.7-1.pgdg13+5)
+CREATE TABLE
+INSERT 0 3
+b = FALSE|1
+b <> FALSE|2
+b = TRUE|2
+b <> TRUE|1
+NOT b|1
+b|2
+NOT b = FALSE|2
+b IS NULL|3
+ERROR:  operator does not exist: boolean = integer
+LINE 1: SELECT 'b = 2', id FROM t WHERE b = 2;
+                                          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

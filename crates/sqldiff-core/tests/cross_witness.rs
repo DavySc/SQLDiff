@@ -1186,3 +1186,154 @@ fn a_cast_literal_still_needs_a_column_that_holds_it() {
     ev_no_witness(&a, &b, "CREATE TABLE ev (id integer, flag integer);", EV_PG);
     ev_different(&a, &b);
 }
+
+// ---- bit columns that are PostgreSQL booleans ------------------------------
+
+const BIT_TS: &str =
+    "CREATE TABLE item (item_id int PRIMARY KEY, active bit NOT NULL, opt bit NULL, qty int NULL);";
+const BIT_PG: &str = "CREATE TABLE item (item_id integer PRIMARY KEY, active boolean NOT NULL, opt boolean, qty integer);";
+
+/// A T-SQL statement against a PostgreSQL one, each with its own catalog.
+fn with_catalogs(ta: &str, pa: &str, ca: &str, cb: &str) -> Report {
+    let opts = Options {
+        catalog_a: vec![Artifact::new("catalog.sql", T, ta)],
+        catalog_b: vec![Artifact::new("catalog.sql", P, pa)],
+        ..Options::default()
+    };
+    diff(
+        &Artifact::new("a.sql", T, ts(ca)),
+        &Artifact::new("b.sql", P, pg(cb)),
+        &opts,
+    )
+}
+
+fn bit_run(a: &str, b: &str) -> Report {
+    with_catalogs(BIT_TS, BIT_PG, a, b)
+}
+
+/// The witness's text for two DELETE conditions on the bit table.
+fn bit_delete(a: &str, b: &str) -> String {
+    let r = bit_run(
+        &format!("DELETE FROM dbo.item WHERE {a};"),
+        &format!("DELETE FROM item WHERE {b};"),
+    );
+    assert_eq!(r.verdict(), Verdict::Different, "{a} / {b}: {r:#?}");
+    let f = witness(&r).unwrap_or_else(|| panic!("no witness: {:#?}", r.findings));
+    assert!(ids(f).contains(&"ASM-WITNESS-DATA"));
+    assert!(ids(f).contains(&"ASM-BIT-BOOLEAN-COLUMN"));
+    f.witness.clone()
+}
+
+fn bit_no_witness(a: &str, b: &str) {
+    let r = bit_run(a, b);
+    assert!(witness(&r).is_none(), "{a} / {b}: {:#?}", r.findings);
+}
+
+#[test]
+fn a_bit_column_compared_with_0_or_1_has_a_witness() {
+    // Both statements select the row for one of the values only.
+    let w = bit_delete("active = 0", "active <> FALSE");
+    assert!(
+        w.contains("item holds the row (active = 0 (false))")
+            && w.contains("(T-SQL) deletes 1 row")
+            && w.contains("(PostgreSQL) deletes no row"),
+        "{w}"
+    );
+    let w = bit_delete("active = 1", "NOT active");
+    assert!(w.contains("(active = 0 (false))"), "{w}");
+    let w = bit_delete("active <> 1", "active");
+    assert!(w.contains("(active = 0 (false))"), "{w}");
+    // Only NULL tells these apart.
+    let w = bit_delete("opt = 0", "opt <> TRUE OR opt IS NULL");
+    assert!(w.contains("(opt = NULL)"), "{w}");
+    // The values an UPDATE leaves are shown as both sides hold them.
+    let r = bit_run(
+        "UPDATE dbo.item SET qty = @Qty WHERE active = 1;",
+        "UPDATE item SET qty = p_qty WHERE active = FALSE;",
+    );
+    let f = witness(&r).unwrap_or_else(|| panic!("{:#?}", r.findings));
+    assert!(
+        f.witness.contains("(0 (false), <value 1>)"),
+        "{}",
+        f.witness
+    );
+    let w = bit_delete("active = 1", "active AND qty = 5");
+    assert!(w.contains("(active = 1 (true), qty = "), "{w}");
+}
+
+#[test]
+fn a_bit_column_rewritten_has_no_witness() {
+    for (a, b) in [
+        ("active = 0", "NOT active"),
+        ("active = 0", "active <> TRUE"),
+        ("active <> 1", "active = FALSE"),
+        ("active = 1", "active <> FALSE"),
+        ("active = 1", "active"),
+        ("opt = 0", "opt <> TRUE"),
+        ("opt <> 0", "opt"),
+        // `active` is NOT NULL: no row tells these apart.
+        ("active = 0", "active = FALSE OR active IS NULL"),
+    ] {
+        bit_no_witness(
+            &format!("DELETE FROM dbo.item WHERE {a};"),
+            &format!("DELETE FROM item WHERE {b};"),
+        );
+    }
+}
+
+#[test]
+fn a_bit_column_used_otherwise_gives_up() {
+    for (a, b) in [
+        // Another number: SQL Server compares it with the bit as int.
+        ("active = 2", "active::integer <> 2"),
+        // Ordering, a parameter, another column.
+        ("active < 1", "active::integer <= 1"),
+        ("active = @Id", "active::integer <> p_id"),
+        ("active = opt", "active <> opt"),
+    ] {
+        bit_no_witness(
+            &format!("DELETE FROM dbo.item WHERE {a};"),
+            &format!("DELETE FROM item WHERE {b};"),
+        );
+    }
+    // Set by the statement.
+    bit_no_witness(
+        "UPDATE dbo.item SET active = 1 WHERE active = 0;",
+        "UPDATE item SET active = TRUE WHERE active <> FALSE;",
+    );
+}
+
+#[test]
+fn a_bit_column_the_catalogs_do_not_pair_gives_up() {
+    let (a, b) = (
+        "DELETE FROM dbo.item WHERE active = 0;",
+        "DELETE FROM item WHERE active <> FALSE;",
+    );
+    assert!(witness(&bit_run(a, b)).is_some());
+    for (ta, pa, b) in [
+        // Not a bit on T-SQL.
+        (
+            BIT_TS.replace("active bit", "active int"),
+            BIT_PG.to_string(),
+            b,
+        ),
+        // Not a boolean on PostgreSQL.
+        (
+            BIT_TS.to_string(),
+            BIT_PG.replace("active boolean", "active date"),
+            b,
+        ),
+        // Computed by the database.
+        (
+            BIT_TS.to_string(),
+            BIT_PG.replace(
+                "active boolean NOT NULL",
+                "active boolean GENERATED ALWAYS AS (qty > 0) STORED NOT NULL",
+            ),
+            b,
+        ),
+    ] {
+        let r = with_catalogs(&ta, &pa, a, b);
+        assert!(witness(&r).is_none(), "{ta} {pa}: {:#?}", r.findings);
+    }
+}
