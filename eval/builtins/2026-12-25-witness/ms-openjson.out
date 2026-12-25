@@ -13,7 +13,7 @@ strict|1|a|0|2020-01-01
  | 
 -|-
 empty object|0
-Msg 245, Level 16, State 1, Server e40f16a6cd7d, Line 2
+Msg 245, Level 16, State 1, Server 7bf92bdc096d, Line 2
 Conversion failed when converting the nvarchar value 'x' to data type int.
  |c|v|nv|ti|si|i|bi|b|d|f|r|dt
 -|-|-|--|--|--|-|--|-|-|-|-|--
@@ -21,7 +21,36 @@ takes|a    |a|a|0|0|0|0|0|.00|0.0|0.0|2020-01-01
  |d|b|f
 -|-|-|-
 takes more|.00|0|0.0
-Msg 206, Level 16, State 2, Server e40f16a6cd7d, Line 2
+Msg 206, Level 16, State 2, Server 7bf92bdc096d, Line 2
 Operand type clash: date is incompatible with int
-Msg 206, Level 16, State 2, Server e40f16a6cd7d, Line 1
+Msg 206, Level 16, State 2, Server 7bf92bdc096d, Line 1
 Operand type clash: date is incompatible with int
+ |id|v|cs|c
+-|--|-|--|-
+converted|0|a|a|a  
+converted|1|a|a|a  
+ |id|v|cs|c|n|ti|m|f|sm|b|dt
+-|--|-|--|-|-|--|-|-|--|-|--
+isnull|0|a|a|a  |0|0|.00000000000000000000000000000000000000|0.0|.0000|0|2020-01-01
+isnull|1|a|a|a  |0|0|.00000000000000000000000000000000000000|0.0|.0000|0|2020-01-01
+ |id|v|cs|c|n|ti|m|f|sm|b|dt
+-|--|-|--|-|-|--|-|-|--|-|--
+coalesce|0|a|a|a  |0|0|.00000000000000000000000000000000000000|0.0|.0000|0|2020-01-01
+coalesce|1|a|a|a  |0|0|.00000000000000000000000000000000000000|0.0|.0000|0|2020-01-01
+ |id|v|n
+-|--|-|-
+null replacement|0|a|0
+null replacement|1|a|0
+Msg 245, Level 16, State 1, Server 7bf92bdc096d, Line 1
+Conversion failed when converting the nvarchar value 'a' to data type int.
+Msg 245, Level 16, State 1, Server 7bf92bdc096d, Line 1
+Conversion failed when converting the nvarchar value 'a' to data type int.
+ |v|n
+-|-|-
+literal of another family|z|0
+Msg 8134, Level 16, State 1, Server 7bf92bdc096d, Line 1
+Divide by zero error encountered.
+The statement has been terminated.
+Msg 2628, Level 16, State 1, Server 7bf92bdc096d, Line 1
+String or binary data would be truncated in table 'tempdb.dbo.#r__________________________________________________________________________________________________________________000000000005', column 'v'. Truncated value: 'abcdefghijklmnopqrst'.
+The statement has been terminated.

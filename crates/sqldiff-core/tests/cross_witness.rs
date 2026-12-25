@@ -840,6 +840,129 @@ fn update_from_a_json_document_gives_up() {
     );
 }
 
+/// The same SET value on both sides, or one spelling per side, with the
+/// operator of the filter changed on the PostgreSQL side.
+fn wrapped_pair(with: &str, col: &str, pg_ty: &str, sets: [&str; 2]) -> (String, String) {
+    (
+        ts_doc(
+            &format!("{}, flag = @Qty", sets[0]),
+            &format!("{col} {with}"),
+            "item.item_id = @Id",
+        ),
+        pg_doc(
+            &format!("{}, flag = p_qty", sets[1]),
+            &[(col, col, pg_ty)],
+            "item.item_id <> p_id",
+        ),
+    )
+}
+
+#[test]
+fn update_from_a_json_document_with_a_wrapped_value() {
+    for (with, col, pg_ty, sets) in [
+        // Converted to the column's length, or padded to it.
+        (
+            "nvarchar(200)",
+            "name",
+            "varchar(200)",
+            ["name = j.name"; 2],
+        ),
+        ("nvarchar(50)", "code", "varchar(50)", ["code = j.code"; 2]),
+        // Replaced by the column itself where NULL.
+        (
+            "nvarchar(100)",
+            "name",
+            "varchar(100)",
+            [
+                "name = ISNULL(j.name, item.name)",
+                "name = COALESCE(j.name, item.name)",
+            ],
+        ),
+        (
+            "int",
+            "qty",
+            "integer",
+            ["qty = COALESCE(j.qty, item.qty)"; 2],
+        ),
+        (
+            "int",
+            "qty",
+            "integer",
+            ["qty = ISNULL(j.qty, NULL)", "qty = COALESCE(j.qty, NULL)"],
+        ),
+        // Both, one inside the other.
+        (
+            "nvarchar(200)",
+            "name",
+            "varchar(200)",
+            ["name = COALESCE(j.name, item.name)"; 2],
+        ),
+        (
+            "int",
+            "qty",
+            "integer",
+            ["qty = COALESCE(COALESCE(j.qty, item.qty), NULL)"; 2],
+        ),
+    ] {
+        let (a, b) = wrapped_pair(with, col, pg_ty, sets);
+        let w = doc_different(&a, &b);
+        assert!(w.contains("one JSON object"), "{w}");
+        // Dropping the filter shows the same way.
+        doc_different(&a, &b.replace("item.item_id <> p_id", "1 = 1"));
+        // A rewritten filter shows nothing.
+        no_witness(
+            &a,
+            T,
+            &b.replace("item.item_id <> p_id", "p_id = item.item_id"),
+            P,
+        );
+    }
+}
+
+/// Values that could fail the statement, or that the two sides compute
+/// differently, give up although the filter differs.
+#[test]
+fn update_from_a_json_document_with_a_wrapped_value_gives_up() {
+    let text = ("nvarchar(100)", "name", "varchar(100)");
+    let int = ("int", "qty", "integer");
+    for ((with, col, pg_ty), sets) in [
+        // Another column, or a literal, takes part in the result type.
+        (int, ["qty = COALESCE(j.qty, item.item_id)"; 2]),
+        (text, ["name = COALESCE(j.name, item.code)"; 2]),
+        (text, ["name = COALESCE(j.name, 0)"; 2]),
+        (int, ["qty = COALESCE(j.qty, 'x')"; 2]),
+        (int, ["qty = COALESCE(j.qty, 0)"; 2]),
+        // The column's own value comes first.
+        (int, ["qty = COALESCE(item.qty, j.qty)"; 2]),
+        // Computed from the source column.
+        (int, ["qty = j.qty + 1"; 2]),
+        (int, ["qty = 100 / j.qty"; 2]),
+        (int, ["qty = COALESCE(j.qty, item.qty) + 1"; 2]),
+        (int, ["qty = NULLIF(j.qty, item.qty)"; 2]),
+        // The two sides' values are not equal to the comparison.
+        (text, ["name = ISNULL(j.name, item.name)", "name = j.name"]),
+        (
+            text,
+            ["name = j.name", "name = COALESCE(j.name, item.name)"],
+        ),
+    ] {
+        let (a, b) = wrapped_pair(with, col, pg_ty, sets);
+        no_witness(&a, T, &b, P);
+    }
+    // ISNULL cuts the column's value to the shorter type of the property;
+    // COALESCE does not.
+    let (a, b) = wrapped_pair(
+        "nvarchar(50)",
+        "name",
+        "varchar(50)",
+        [
+            "name = ISNULL(j.name, item.name)",
+            "name = COALESCE(j.name, item.name)",
+        ],
+    );
+    no_witness(&a, T, &b, P);
+}
+
 // ---- date and time literals ---------------------------------------------
 
 const EV_TSQL: &str = "CREATE TABLE ev (id integer PRIMARY KEY, validto datetime2(7), day date, flag integer, qty integer);";
