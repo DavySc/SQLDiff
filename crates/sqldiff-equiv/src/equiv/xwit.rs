@@ -30,7 +30,7 @@ use crate::model::Assumption;
 pub fn witness_data() -> Assumption {
     Assumption::default(
         "ASM-WITNESS-DATA",
-        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings or NULLs it gives them, and no constraint or trigger rejects or replaces the write",
+        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings, date and time values or NULLs it gives them, a column the statement fills from a JSON document holds a value of the type the statement reads it as, and no constraint or trigger rejects or replaces the write",
     )
 }
 
