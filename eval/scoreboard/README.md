@@ -25,8 +25,18 @@ writes `scoreboard.json`, `scoreboard.md` and `baseline.candidate.json`.
 - **Blockers** are the engine's own rule id (`rules[0]` of the unit) with the
   unit's status, never a regex over message text.
 - **Cross-dialect drift** = behaviour-changing WHERE mutants of the converted
-  side that the engine reports as different, over all such mutants, plus the
-  share among pairs that were equal before the edit.
+  side. **Detected** (the headline) = those reported different whose unmutated
+  pair was not different, over all mutants of such pairs. Mutants of a pair
+  that already differs detect nothing and are shown apart; "all mutants
+  different" keeps the earlier number, which mixed the two. The table also
+  gives the share among pairs that were equal before the edit.
+- **Catalogs**: every diff of the PostgreSQL check gets the tree's table and
+  function definitions (`--catalog-a` the source files, `--catalog-b` the
+  converted files of the conversion report whose path matches
+  `XWMUT_CATALOG`; `scoreboard.py` sets it per target in `XW_CATALOG`). The
+  Db2 for i check gets none: most of its tables do not convert, and a partial
+  catalog makes almost every unmutated pair different, leaving nothing to
+  detect on.
 - **Wall time** is a sum over runs, two runs at a time; not gated.
 
 Only wall time varies between runs of the same binary.
@@ -37,8 +47,11 @@ The job fails on
 
 1. a **false equal**: a behaviour-changing mutant reported equal;
 2. a **witness on a meaning-preserving edit**;
-3. a **drop in clean units** of any run, or in different cross-dialect
-   mutants, against `baseline.json`.
+3. a **drop in clean units** of any run, or in detected cross-dialect
+   mutants, against `baseline.json`;
+4. a **detected rate under the floor** `cross_dialect_min_rate` in
+   `baseline.json` (PostgreSQL only; the measured rate rounded down to a whole
+   percent, raised as the rate rises).
 
 A change that lowers a number on purpose (a soundness fix: the earlier
 number was too high) lowers `baseline.json` in the same PR, with the reason

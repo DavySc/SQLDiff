@@ -446,3 +446,396 @@ fn changes_that_compensate_each_other_have_no_witness() {
     );
     assert!(witness(&r).is_none(), "{:#?}", r.findings);
 }
+
+// ---- SELECT assigning several variables ---------------------------------
+
+/// A procedure that sets two OUT parameters from one row, as T-SQL writes
+/// it and as the converter writes it for PostgreSQL.
+fn ts_row(cond: &str) -> String {
+    format!(
+        "CREATE PROCEDURE dbo.p @Id int, @a int OUTPUT, @b int OUTPUT AS BEGIN
+         SELECT TOP 1 @a = item_id, @b = qty FROM dbo.item WHERE {cond}; END"
+    )
+}
+
+fn pg_row_as(params: &str, cond: &str, sets: &str, rest: &str) -> String {
+    format!(
+        "CREATE PROCEDURE p({params}) LANGUAGE plpgsql AS $$
+         BEGIN
+           DECLARE r record;
+           BEGIN
+             FOR r IN SELECT item_id AS c1, qty AS c2 FROM item WHERE {cond} LIMIT 1 LOOP
+               {sets}
+             END LOOP;
+           END;
+           {rest}
+         END; $$;"
+    )
+}
+
+const ROW_PARAMS: &str = "p_id integer, INOUT p_a integer, INOUT p_b integer";
+const ROW_SETS: &str = "p_a := r.c1; p_b := r.c2;";
+
+fn pg_row(cond: &str) -> String {
+    pg_row_as(ROW_PARAMS, cond, ROW_SETS, "")
+}
+
+#[test]
+fn several_assigned_variables() {
+    let w = different(&ts_row("flag = @Id"), T, &pg_row("flag <> p_id"), P);
+    assert!(w.contains("sets (a / p_a, b / p_b) to ("), "{w}");
+    assert!(
+        w.contains("item holds the rows") && w.contains("sets them to ("),
+        "{w}"
+    );
+    // Another column picks another row.
+    different(&ts_row("flag = @Id"), T, &pg_row("qty = p_id"), P);
+}
+
+#[test]
+fn several_assigned_variables_rewritten() {
+    for cond in ["p_id = flag", "(flag = p_id)", "NOT (flag <> p_id)"] {
+        no_witness(&ts_row("flag = @Id"), T, &pg_row(cond), P);
+    }
+    // With no row the targets keep what the caller passed on one side and
+    // may not on the other: these differ only there.
+    no_witness(
+        &ts_row("flag = @Id"),
+        T,
+        &pg_row("flag = p_id AND qty > 5"),
+        P,
+    );
+    // Several qualifying rows on one side only: which one is read is not
+    // decided.
+    no_witness(&ts_row("flag = @Id"), T, &pg_row("flag >= p_id"), P);
+    // Only with several qualifying rows.
+    no_witness(
+        &ts_row("flag = @Id ORDER BY qty"),
+        T,
+        &pg_row("flag = p_id ORDER BY qty DESC"),
+        P,
+    );
+}
+
+#[test]
+fn several_assigned_variables_give_up() {
+    let (a, b) = (ts_row("flag = @Id"), pg_row("flag <> p_id"));
+    // A target that is not an OUT parameter, on either side.
+    no_witness(&a.replace(" OUTPUT", ""), T, &b, P);
+    no_witness(&a, T, &b.replace("INOUT ", ""), P);
+    // Different targets.
+    no_witness(
+        "CREATE PROCEDURE dbo.p @Id int, @a int OUTPUT, @b int OUTPUT, @c int OUTPUT AS BEGIN
+         SELECT TOP 1 @a = item_id, @b = qty FROM dbo.item WHERE flag = @Id; END",
+        T,
+        &pg_row_as(
+            "p_id integer, INOUT p_a integer, INOUT p_b integer, INOUT p_c integer",
+            "flag <> p_id",
+            "p_a := r.c1; p_c := r.c2;",
+            "",
+        ),
+        P,
+    );
+    // A target another statement reads.
+    no_witness(
+        &a.replace(
+            "; END",
+            "; DELETE FROM dbo.item_price WHERE item_id = @a; END",
+        ),
+        T,
+        &pg_row_as(
+            ROW_PARAMS,
+            "flag <> p_id",
+            ROW_SETS,
+            "DELETE FROM item_price WHERE item_id = p_a;",
+        ),
+        P,
+    );
+    // An ORDER BY key that can fail.
+    no_witness(
+        &ts_row("flag = @Id ORDER BY 100 / qty"),
+        T,
+        &pg_row("flag <> p_id ORDER BY 100 / qty"),
+        P,
+    );
+}
+
+// ---- UPDATE … FROM OPENJSON ----------------------------------------------
+
+/// The converter's PostgreSQL form of `OPENJSON(src) WITH (…) AS alias`.
+fn pg_json(src: &str, cols: &[(&str, &str, &str)], alias: &str) -> String {
+    let list: Vec<String> = cols
+        .iter()
+        .map(|(name, key, ty)| format!("CAST(e ->> '{key}' AS {ty}) AS {name}"))
+        .collect();
+    format!(
+        "(SELECT {} FROM jsonb_array_elements(CASE jsonb_typeof(CAST({src} AS jsonb)) WHEN 'object' THEN CASE CAST({src} AS jsonb) WHEN '{{}}' THEN '[]' ELSE jsonb_build_array(CAST({src} AS jsonb)) END ELSE CAST({src} AS jsonb) END) AS e) AS {alias}",
+        list.join(", ")
+    )
+}
+
+const NAME: &[(&str, &str, &str)] = &[("name", "name", "varchar(50)")];
+
+fn ts_doc(sets: &str, with: &str, cond: &str) -> String {
+    format!(
+        "CREATE PROCEDURE dbo.p @Doc nvarchar(max), @Id int, @Qty int AS BEGIN
+         UPDATE dbo.item SET {sets} FROM OPENJSON(@Doc) WITH ({with}) AS j WHERE {cond}; END"
+    )
+}
+
+fn pg_doc(sets: &str, cols: &[(&str, &str, &str)], cond: &str) -> String {
+    format!(
+        "CREATE PROCEDURE p(p_doc text, p_id integer, p_qty integer) LANGUAGE plpgsql AS $$
+         BEGIN UPDATE item SET {sets} FROM {} WHERE {cond}; END; $$;",
+        pg_json("p_doc", cols, "j")
+    )
+}
+
+const WITH: &str = "name nvarchar(50)";
+const TS_SETS: &str = "name = j.name, qty = @Qty";
+const PG_SETS: &str = "name = j.name, qty = p_qty";
+
+/// An UPDATE from a document has a witness only with the column types known:
+/// none without the catalog.
+fn doc_different(a: &str, b: &str) -> String {
+    let r = run(a, T, b, P, false);
+    assert!(witness(&r).is_none(), "{:#?}", r.findings);
+    let r = run(a, T, b, P, true);
+    assert_eq!(
+        r.verdict(),
+        Verdict::Different,
+        "{:#?} {:?}",
+        r.findings,
+        r.unknown_reasons
+    );
+    let f = witness(&r).unwrap_or_else(|| panic!("no witness: {:#?}", r.findings));
+    assert!(ids(f).contains(&"ASM-WITNESS-DATA"));
+    f.witness.clone()
+}
+
+fn doc_pair(cond_a: &str, cond_b: &str) -> (String, String) {
+    (ts_doc(TS_SETS, WITH, cond_a), pg_doc(PG_SETS, NAME, cond_b))
+}
+
+#[test]
+fn update_from_a_json_document() {
+    let (a, b) = doc_pair("item.item_id = @Id", "item.item_id <> p_id");
+    let w = doc_different(&a, &b);
+    assert!(
+        w.contains("parameter 1 (doc / p_doc) is one JSON object that holds every property the statement reads (name)")
+            && w.contains("(columns item_id, qty)"),
+        "{w}"
+    );
+    let (a, b) = doc_pair(
+        "item.item_id = @Id AND item.qty > @Qty",
+        "item.item_id = p_id OR item.qty > p_qty",
+    );
+    doc_different(&a, &b);
+    // A column set from the document and read by the filter is not shown in
+    // the result: its new value is unknown.
+    let n = ("n", "n", "integer");
+    let w = doc_different(
+        &ts_doc("flag = j.n, qty = @Qty", "n int", "item.flag = @Id"),
+        &pg_doc("flag = j.n, qty = p_qty", &[n], "item.flag <> p_id"),
+    );
+    assert!(
+        w.contains("afterwards item holds (<value 2>) on side A (T-SQL) and (<value 1>) on side B (PostgreSQL) (columns qty)"),
+        "{w}"
+    );
+    let (a, _) = doc_pair("item.item_id = @Id", "");
+    doc_different(&a, &pg_doc(PG_SETS, NAME, "1 = 1"));
+}
+
+#[test]
+fn update_from_a_json_document_rewritten() {
+    for cond in [
+        "p_id = item.item_id",
+        "(item.item_id = p_id)",
+        "NOT (item.item_id <> p_id)",
+    ] {
+        let (a, b) = doc_pair("item.item_id = @Id", cond);
+        no_witness(&a, T, &b, P);
+    }
+    // Only the columns set from the document could differ.
+    no_witness(
+        &ts_doc("name = j.name", WITH, "item.item_id = @Id"),
+        T,
+        &pg_doc("name = j.name", NAME, "item.item_id <> p_id"),
+        P,
+    );
+}
+
+/// A column that cannot take the type its document property is read as fails
+/// both statements for every document: they do not differ.
+#[test]
+fn update_from_a_json_document_into_an_ill_typed_column_gives_up() {
+    for (column, with, pg_ty) in [
+        ("qty", "date", "date"),
+        ("qty", "nvarchar(50)", "varchar(50)"),
+        ("name", "int", "integer"),
+        ("qty", "bit", "boolean"),
+    ] {
+        let sets = format!("{column} = j.v, flag = @Qty");
+        let pg_sets = format!("{column} = j.v, flag = p_qty");
+        no_witness(
+            &ts_doc(&sets, &format!("v {with}"), "item.item_id = @Id"),
+            T,
+            &pg_doc(&pg_sets, &[("v", "v", pg_ty)], "item.item_id <> p_id"),
+            P,
+        );
+    }
+}
+
+/// An identity column takes no value from an UPDATE.
+#[test]
+fn update_from_a_json_document_into_an_identity_column_gives_up() {
+    let catalog = |d, qty: &str| {
+        let ddl =
+            format!("CREATE TABLE item (item_id integer PRIMARY KEY, qty {qty}, flag integer);");
+        vec![Artifact::new("catalog.sql", d, ddl.as_str())]
+    };
+    let a = ts_doc("qty = j.n, flag = @Qty", "n int", "item.item_id = @Id");
+    let n = ("n", "n", "integer");
+    let b = pg_doc("qty = j.n, flag = p_qty", &[n], "item.item_id <> p_id");
+    let verdict = |ts_qty: &str, pg_qty: &str| {
+        let opts = Options {
+            catalog_a: catalog(T, ts_qty),
+            catalog_b: catalog(P, pg_qty),
+            ..Options::default()
+        };
+        let r = diff(
+            &Artifact::new("a.sql", T, &a),
+            &Artifact::new("b.sql", P, &b),
+            &opts,
+        );
+        witness(&r).is_some()
+    };
+    assert!(verdict("int", "integer"));
+    assert!(!verdict("int IDENTITY(1,1)", "integer"));
+    assert!(!verdict("int", "integer GENERATED ALWAYS AS IDENTITY"));
+}
+
+/// Each pair deletes its guard's ground: none may get a witness.
+#[test]
+fn update_from_a_json_document_gives_up() {
+    let (a, b) = doc_pair("item.item_id = @Id", "item.item_id <> p_id");
+    // The document is also stored.
+    no_witness(
+        &a.replace("qty = @Qty", "qty = @Qty, code = @Doc"),
+        T,
+        &b.replace("qty = p_qty", "qty = p_qty, code = p_doc"),
+        P,
+    );
+    // A column of the source in the filter.
+    let n = ("n", "n", "integer");
+    no_witness(
+        &ts_doc(
+            "qty = @Qty",
+            "n int",
+            "item.item_id = @Id AND item.qty = j.n",
+        ),
+        T,
+        &pg_doc(
+            "qty = p_qty",
+            &[n],
+            "item.item_id <> p_id AND item.qty = j.n",
+        ),
+        P,
+    );
+    // Another property is read on one side.
+    no_witness(
+        &a,
+        T,
+        &pg_doc(
+            PG_SETS,
+            &[("name", "Name", "varchar(50)")],
+            "item.item_id <> p_id",
+        ),
+        P,
+    );
+    // A value computed from the document.
+    let with = "name nvarchar(50), n int";
+    let cols: &[_] = &[("name", "name", "varchar(50)"), ("n", "n", "integer")];
+    no_witness(
+        &ts_doc("flag = j.n + 1, qty = @Qty", with, "item.item_id = @Id"),
+        T,
+        &pg_doc("flag = j.n + 1, qty = p_qty", cols, "item.item_id <> p_id"),
+        P,
+    );
+    // Another source column, or no source column, on one side.
+    let with2 = "m int, n int";
+    let cols2: &[_] = &[("m", "m", "integer"), ("n", "n", "integer")];
+    for b_sets in ["flag = j.m, qty = p_qty", "flag = p_id, qty = p_qty"] {
+        no_witness(
+            &ts_doc("flag = j.n, qty = @Qty", with2, "item.item_id = @Id"),
+            T,
+            &pg_doc(b_sets, cols2, "item.item_id <> p_id"),
+            P,
+        );
+    }
+    // A column only one side sets.
+    no_witness(&a, T, &b.replace(", qty = p_qty", ""), P);
+    // One property read as two types.
+    no_witness(
+        &ts_doc(
+            "name = j.name, qty = @Qty",
+            "name nvarchar(50) '$.x', n int '$.x'",
+            "item.item_id = @Id",
+        ),
+        T,
+        &pg_doc(
+            PG_SETS,
+            &[("name", "x", "varchar(50)"), ("n", "x", "integer")],
+            "item.item_id <> p_id",
+        ),
+        P,
+    );
+    // The parameter cannot hold the document.
+    no_witness(
+        &a.replace("nvarchar(max)", "nvarchar(10)"),
+        T,
+        &b.replace("p_doc text", "p_doc varchar(10)"),
+        P,
+    );
+    // Another statement sets the parameter first.
+    no_witness(
+        &a.replace("BEGIN", "BEGIN SET @Doc = N'{}';"),
+        T,
+        &b.replace("BEGIN", "BEGIN p_doc := '{}';"),
+        P,
+    );
+    // A second source.
+    no_witness(
+        &ts_doc(
+            "qty = @Qty",
+            "n int) AS k, OPENJSON(@Doc) WITH (m int",
+            "item.item_id = @Id",
+        ),
+        T,
+        &format!(
+            "CREATE PROCEDURE p(p_doc text, p_id integer, p_qty integer) LANGUAGE plpgsql AS $$
+             BEGIN UPDATE item SET qty = p_qty FROM {}, {} WHERE item.item_id <> p_id; END; $$;",
+            pg_json("p_doc", &[("n", "n", "integer")], "k"),
+            pg_json("p_doc", &[("m", "m", "integer")], "j")
+        ),
+        P,
+    );
+    // A plain UPDATE on one side, either one.
+    let plain_pg =
+        "CREATE PROCEDURE p(p_doc text, p_id integer, p_qty integer) LANGUAGE plpgsql AS $$
+         BEGIN UPDATE item SET qty = p_qty WHERE item_id <> p_id; END; $$;";
+    let plain_ts = "CREATE PROCEDURE dbo.p @Doc nvarchar(max), @Id int, @Qty int AS BEGIN
+         UPDATE dbo.item SET qty = @Qty WHERE item_id = @Id; END";
+    no_witness(
+        &ts_doc("qty = @Qty", WITH, "item.item_id = @Id"),
+        T,
+        plain_pg,
+        P,
+    );
+    no_witness(
+        plain_ts,
+        T,
+        &pg_doc("qty = p_qty", NAME, "item.item_id <> p_id"),
+        P,
+    );
+}

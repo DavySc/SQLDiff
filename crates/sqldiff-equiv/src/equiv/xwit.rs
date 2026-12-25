@@ -7,7 +7,9 @@
 //! small database: one table of one or two rows plus the parameter values.
 //! A witness is an assignment under which both statements finish and their
 //! observable results differ: the rows a DELETE or UPDATE leaves, the row an
-//! INSERT adds, the rows a query returns or a returned value.
+//! INSERT adds, the rows a query returns, a returned value or the values the
+//! OUT parameters get. An `UPDATE … FROM OPENJSON` is run for one kind of
+//! document (`json_source`).
 //!
 //! The terms are dialect-neutral: every place where the dialects behave
 //! differently is an explicit part of the term. The evaluator only models
@@ -28,7 +30,7 @@ use crate::model::Assumption;
 pub fn witness_data() -> Assumption {
     Assumption::default(
         "ASM-WITNESS-DATA",
-        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings or NULLs it gives them, and no constraint or trigger rejects or replaces the write",
+        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings, date and time values or NULLs it gives them, a column the statement fills from a JSON document holds a value of the type the statement reads it as, and no constraint or trigger rejects or replaces the write",
     )
 }
 
@@ -356,6 +358,8 @@ enum What {
     Query,
     Return,
     Assign,
+    /// `SELECT` assigning several variables.
+    AssignRow,
 }
 
 /// The parts of a statement the evaluator runs.
@@ -371,8 +375,13 @@ struct Stmt<'t> {
     /// TOP / LIMIT: at most this many rows (the world keeps to fewer
     /// qualifying rows, so which ones are kept never matters).
     limit: Option<usize>,
-    /// Assigned variable.
-    target: Option<String>,
+    /// Assigned variables.
+    targets: Vec<String>,
+    /// The FROM list of an `UPDATE … FROM`.
+    from: Option<&'t Term>,
+    /// Columns assigned from the JSON document: their values are unknown,
+    /// so they are left out of what is compared (`json_source`).
+    unknown: BTreeSet<String>,
 }
 
 /// A query over one table: `(q distinct items from where group having order page lock)`.
@@ -497,6 +506,22 @@ fn kv_list(set: Option<&Term>) -> R<Vec<(String, &Term)>> {
         .collect()
 }
 
+fn variable(t: &Term) -> R<String> {
+    t.is("sym")
+        .then(|| t.kid(0).and_then(Term::atom))
+        .flatten()
+        .map(str::to_string)
+        .ok_or_else(|| "assigned variable".into())
+}
+
+/// An ORDER BY key that cannot fail: a column, a parameter, a literal or a
+/// random value.
+fn plain_order_key(t: &Term) -> bool {
+    t.is("ord")
+        && t.kid(0)
+            .is_some_and(|k| matches!(k.head(), "col" | "sym" | "num" | "str" | "fresh"))
+}
+
 fn statement(t: &Term) -> R<Stmt<'_>> {
     let k = t.kids();
     let base = |what| Stmt {
@@ -507,7 +532,9 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         items: Vec::new(),
         distinct: false,
         limit: None,
-        target: None,
+        targets: Vec::new(),
+        from: None,
+        unknown: BTreeSet::new(),
     };
     match t.head() {
         "delete" if k.len() == 2 => Ok(Stmt {
@@ -519,6 +546,14 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
             table: Some(table_atom(k.first())?),
             sets: kv_list(k.get(1))?,
             filter: Some(&k[2]),
+            ..base(What::Update)
+        }),
+        // Only over one OPENJSON source (`search` checks it).
+        "update-from" if k.len() == 4 => Ok(Stmt {
+            table: Some(table_atom(k.first())?),
+            sets: kv_list(k.get(1))?,
+            from: Some(&k[2]),
+            filter: Some(&k[3]),
             ..base(What::Update)
         }),
         "insert1" if k.len() == 2 => Ok(Stmt {
@@ -544,12 +579,195 @@ fn statement(t: &Term) -> R<Stmt<'_>> {
         // Only an OUT parameter's value is seen by the caller (`search`
         // checks that nothing later reads or sets it).
         "assign" if k.len() == 2 && k[0].is("sym") => Ok(Stmt {
-            target: k[0].kid(0).and_then(Term::atom).map(str::to_string),
+            targets: vec![variable(&k[0])?],
             items: vec![&k[1]],
             ..base(What::Assign)
         }),
+        // `SELECT @a = x, @b = y FROM t …`: the same, for several OUT
+        // parameters set from one row.
+        "assign-row" if k.len() == 2 && k[0].is("targets") && k[1].is("scalar") => {
+            let t = k[1].kid(0).ok_or("assign-row shape")?;
+            let q = query(t, false)?;
+            // One row is read, so the order never picks it; a key that can
+            // fail (a division) could still stop the statement.
+            let order = &t.kids()[6];
+            if !order.is("order") || !order.kids().iter().all(plain_order_key) {
+                return Err("ORDER BY of an expression".into());
+            }
+            let targets = k[0].kids().iter().map(variable).collect::<R<Vec<_>>>()?;
+            if targets.len() != q.items.len() {
+                return Err("assign-row shape".into());
+            }
+            Ok(Stmt {
+                table: Some(q.table),
+                filter: Some(q.filter),
+                items: q.items,
+                distinct: q.distinct,
+                limit: q.limit,
+                targets,
+                ..base(What::AssignRow)
+            })
+        }
         h => Err(format!("`{h}` statements are not evaluated")),
     }
+}
+
+// ---- UPDATE … FROM OPENJSON ----------------------------------------------
+
+/// The document parameter of an `UPDATE … FROM OPENJSON`.
+struct Json {
+    param: usize,
+    /// The properties the statement reads.
+    keys: Vec<String>,
+}
+
+fn unhex(s: &str) -> Option<String> {
+    let b = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(b).ok()
+}
+
+/// Whether a column of type `column` certainly takes some non-null value an
+/// OPENJSON column of type `read_as` (the `jc` term's type, `json_type_tag`)
+/// reads, in both dialects and without error. One value per WITH type does for
+/// every column admitted here: a one-letter string, 0, a date, false. Pairs
+/// of one family only; anything else, such as a number into a string column,
+/// a date into a timestamp or T-SQL `text`, is not claimed.
+fn takes(column: Ty, read_as: &str) -> bool {
+    match read_as.split(':').next() {
+        Some("str") => {
+            matches!(column.fam, Fam::Char | Fam::VarChar) && column.len.map_or(true, |l| l >= 1)
+        }
+        // 0 is in every integer type's range, T-SQL tinyint and bit included.
+        Some("int" | "bigint") => matches!(column.fam, Fam::Int | Fam::Exact | Fam::Float),
+        Some("dec") => matches!(column.fam, Fam::Exact | Fam::Float),
+        Some("date") => column.fam == Fam::Date,
+        // PostgreSQL boolean, or T-SQL bit (an integer of one bit).
+        Some("bool") => {
+            column.fam == Fam::Bool || (column.fam == Fam::Int && column.len == Some(1))
+        }
+        _ => false,
+    }
+}
+
+/// Admits a pair of `UPDATE t SET … FROM OPENJSON(@doc) WITH (…) WHERE …`
+/// and takes the columns assigned from the document out of the comparison.
+///
+/// The witness picks for `@doc` one JSON object that holds every property
+/// the statement reads, each with a non-null scalar in the plain form of its
+/// column's type (ASM-OPENJSON-VALUES). Such a document gives exactly one
+/// source row on both sides: OPENJSON reads an object as one row (only `{}`
+/// has none, and this object has a property), and the PostgreSQL form
+/// (`canon::pg_json_rows`, the only one lowered to `openjson`) passes an
+/// object other than `{}` to `jsonb_array_elements` wrapped in a one-element
+/// array. No path, lax or strict, fails or reads NULL, because every
+/// property is there, and no conversion fails, because each value is one of
+/// its type; two columns reading one property could ask two forms of it, so
+/// that is refused. Each row the filter keeps is then updated once.
+///
+/// A column assigned from the document must be able to take such a value, or
+/// every such document fails both statements alike (a `date` into an `int`
+/// column) and there is no difference to show. So on both sides the target
+/// column's type must be known from the schema and take the WITH type without
+/// error for some value (`takes`), and the column must not be an identity,
+/// generated or period column. The document can hold that value: a string
+/// short enough for a `varchar(10)` column read as `nvarchar(50)`, 0, a date.
+///
+/// What the assigned columns then hold is not computed: they are left out of
+/// the rows compared on both sides (two row sets that differ without them
+/// differ with them). That no constraint or trigger rejects the document's
+/// values is part of ASM-WITNESS-DATA. So a value read from the document must
+/// be the bare source column, the same on both sides, and the document may
+/// reach the statement only through this one source.
+fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<Option<Json>> {
+    let Some(from) = a.from else {
+        return Ok(None);
+    };
+    // One term for both sides, so one source, columns and paths.
+    if b.from != Some(from) {
+        return Err("different FROM lists".into());
+    }
+    let [source] = from.kids() else {
+        return Err("FROM of several sources".into());
+    };
+    let [table, src, cols] = source.kids() else {
+        return Err("FROM of other than OPENJSON".into());
+    };
+    if !source.is("openjson") {
+        return Err("FROM of other than OPENJSON".into());
+    }
+    let table = table.atom().ok_or("OPENJSON name")?;
+    let param = variable(src)?
+        .strip_prefix('p')
+        .and_then(|i| i.parse::<usize>().ok())
+        .filter(|i| *i > 0)
+        .ok_or("OPENJSON of something other than a parameter")?;
+    let mut keys = Vec::new();
+    for c in cols.kids() {
+        let key = c
+            .kid(1)
+            .and_then(Term::atom)
+            .and_then(|k| k.strip_prefix("key:"))
+            .and_then(unhex)
+            .ok_or("OPENJSON column")?;
+        if keys.contains(&key) {
+            return Err("two OPENJSON columns read one property".into());
+        }
+        keys.push(key);
+    }
+    if [&*a, &*b].iter().any(|s| {
+        s.filter.is_some_and(|f| f.any(&|x| x == src))
+            || s.sets.iter().any(|(_, v)| v.any(&|x| x == src))
+    }) {
+        return Err("the JSON document is used elsewhere in the statement".into());
+    }
+    // Room for the braces, names and short values of the object.
+    let room: usize = 2 + keys.iter().map(|k| k.len() + 16).sum::<usize>();
+    for side in sides {
+        let ty = side.unit.params.get(param - 1).and_then(|p| p.ty);
+        if !ty.is_some_and(|t| t.is_string() && t.len.map_or(true, |l| l as usize >= room)) {
+            return Err("the JSON parameter may not hold the document".into());
+        }
+    }
+    if a.sets.iter().map(|x| &x.0).ne(b.sets.iter().map(|x| &x.0)) {
+        return Err("different updated columns".into());
+    }
+    let reads = |v: &Term| v.any(&|x| x.is("col") && x.kid(0).and_then(Term::atom) == Some(table));
+    let target = a.table.as_deref().ok_or("UPDATE without a table")?;
+    let target = target.rsplit_once('.').map_or(target, |x| x.1);
+    for ((col, x), (_, y)) in a.sets.iter().zip(&b.sets) {
+        if !reads(x) && !reads(y) {
+            continue;
+        }
+        if x != y || !x.is("col") {
+            return Err(format!("{col} is computed from the JSON document"));
+        }
+        let read_as = cols
+            .kids()
+            .iter()
+            .find(|c| c.kid(0) == x.kid(1))
+            .and_then(|c| c.kid(3))
+            .and_then(Term::atom)
+            .ok_or("OPENJSON column")?;
+        for side in sides {
+            let column = side.schema.table(target).and_then(|t| t.column(col));
+            let Some(column) = column else {
+                return Err(format!("the type of {col} is not known"));
+            };
+            if column.identity || column.generated || column.period || !takes(column.ty, read_as) {
+                return Err(format!("{col} may not take a {read_as} value"));
+            }
+        }
+        a.unknown.insert(col.clone());
+    }
+    b.unknown = a.unknown.clone();
+    for s in [a, b] {
+        let unknown = &s.unknown;
+        s.sets.retain(|(c, _)| !unknown.contains(c));
+    }
+    Ok(Some(Json { param, keys }))
 }
 
 // ---- evaluation ---------------------------------------------------------
@@ -771,6 +989,7 @@ impl World<'_> {
                             n.insert(c.clone(), self.value(v, r)?);
                         }
                     }
+                    n.retain(|c, _| !s.unknown.contains(c));
                     out.push(tuple(&n));
                 }
                 out.sort();
@@ -808,6 +1027,26 @@ impl World<'_> {
             What::Return | What::Assign => {
                 Ok(Obs::Value(self.value(s.items[0], &BTreeMap::new())?))
             }
+            What::AssignRow => {
+                let mut hits = Vec::new();
+                for r in rows {
+                    if keep(r)? {
+                        let mut t = Vec::new();
+                        for it in &s.items {
+                            t.push(self.value(it, r)?);
+                        }
+                        hits.push(t);
+                    }
+                }
+                // As for one variable: with no row each target keeps its
+                // earlier value, which is the caller's on T-SQL and need not
+                // be on the other side, and with several it depends on the
+                // order. Only exactly one row is compared.
+                match (hits.len(), hits.pop()) {
+                    (1, Some(t)) => Ok(Obs::Values(t)),
+                    _ => Err(Stop::Fail),
+                }
+            }
         }
     }
 }
@@ -823,6 +1062,8 @@ enum Obs {
     /// The inserted row, by column.
     Row(Vec<(String, V)>),
     Value(V),
+    /// The values of the assigned variables, in target order.
+    Values(Vec<V>),
 }
 
 // ---- domains ------------------------------------------------------------
@@ -944,7 +1185,7 @@ fn domain(need: &Need, s: &Slot, kind: Kind, tys: &[Option<Ty>; 2], nullable: bo
 /// make the chosen rows unreachable, writes after it could undo or repeat
 /// the difference) or assigns a parameter it reads, and every other
 /// statement was lowered.
-fn isolated(need: &Need, others: [&[&Term]; 2]) -> R<()> {
+fn isolated(need: &Need, document: Option<&Json>, others: [&[&Term]; 2]) -> R<()> {
     let table = need.table.as_deref();
     let params: Vec<String> = need
         .kinds
@@ -953,6 +1194,7 @@ fn isolated(need: &Need, others: [&[&Term]; 2]) -> R<()> {
             Slot::Param(i) => Some(format!("p{i}")),
             Slot::Col(_) => None,
         })
+        .chain(document.map(|j| format!("p{}", j.param)))
         .collect();
     for t in others.iter().flat_map(|l| l.iter()) {
         if t.is("raw") {
@@ -991,16 +1233,15 @@ const MAX_WORLDS: usize = 400_000;
 /// `others` holds every other statement of each routine; the caller only
 /// searches when all of them are proven equal to their counterparts.
 pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -> R<Found> {
-    let a = statement(x)?;
-    let b = statement(y)?;
-    if a.what != b.what {
+    let mut a = statement(x)?;
+    let mut b = statement(y)?;
+    if a.what != b.what || a.from.is_some() != b.from.is_some() {
         return Err("different kinds of statement".into());
     }
-    if a.what == What::Assign {
-        let t = a.target.clone().unwrap_or_default();
-        if b.target.as_deref() != Some(t.as_str()) {
-            return Err("different variables assigned".into());
-        }
+    if a.targets != b.targets {
+        return Err("different variables assigned".into());
+    }
+    for t in &a.targets {
         let out = |s: &Side| {
             t.strip_prefix('p')
                 .and_then(|i| i.parse::<usize>().ok())
@@ -1032,6 +1273,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
     if a.items.len() != b.items.len() {
         return Err("different number of result columns".into());
     }
+    let json = json_source(&mut a, &mut b, [sa, sb])?;
     let mut need = Need {
         table: a.table.clone(),
         scalar_ok: a.table.is_none(),
@@ -1057,7 +1299,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         }
     }
     need.propagate()?;
-    isolated(&need, others)?;
+    isolated(&need, json.as_ref(), others)?;
     let sides = [sa, sb];
     let table = need.table.clone();
     let mut params: Vec<(usize, Vec<V>)> = Vec::new();
@@ -1122,7 +1364,18 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         }
         let mut idx = vec![0usize; doms.len()];
         loop {
-            if let Some(f) = try_world(&a, &b, &params, cols, nrows, &doms, &idx, sa, sb)? {
+            if let Some(f) = try_world(
+                &a,
+                &b,
+                json.as_ref(),
+                &params,
+                cols,
+                nrows,
+                &doms,
+                &idx,
+                sa,
+                sb,
+            )? {
                 let mut assumptions = Vec::new();
                 if reads_rows || a.what == What::Insert {
                     assumptions.push(witness_data());
@@ -1157,6 +1410,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
 fn try_world(
     a: &Stmt,
     b: &Stmt,
+    json: Option<&Json>,
     params: &[(usize, Vec<V>)],
     cols: &[(String, Vec<V>)],
     nrows: usize,
@@ -1202,7 +1456,7 @@ fn try_world(
     if oa == ob {
         return Ok(None);
     }
-    Ok(Some(describe(a, &pv, cols, &rows, &oa, &ob, sa, sb)))
+    Ok(Some(describe(a, json, &pv, cols, &rows, &oa, &ob, sa, sb)))
 }
 
 // ---- the witness in words ---------------------------------------------------
@@ -1234,6 +1488,7 @@ fn show_rows(rows: &[Vec<V>]) -> String {
 #[allow(clippy::too_many_arguments)]
 fn describe(
     s: &Stmt,
+    json: Option<&Json>,
     params: &BTreeMap<usize, V>,
     cols: &[(String, Vec<V>)],
     rows: &[BTreeMap<String, V>],
@@ -1242,8 +1497,7 @@ fn describe(
     sa: &Side,
     sb: &Side,
 ) -> String {
-    let mut inputs = Vec::new();
-    for (i, v) in params {
+    let names = |i: usize| {
         let name = |s: &Side| {
             s.unit
                 .params
@@ -1252,8 +1506,23 @@ fn describe(
                 .unwrap_or_default()
         };
         let (na, nb) = (name(sa), name(sb));
-        let names = if na == nb { na } else { format!("{na} / {nb}") };
-        inputs.push(format!("parameter {i} ({names}) is {}", v.show()));
+        if na == nb {
+            na
+        } else {
+            format!("{na} / {nb}")
+        }
+    };
+    let mut inputs = Vec::new();
+    for (i, v) in params {
+        inputs.push(format!("parameter {i} ({}) is {}", names(*i), v.show()));
+    }
+    if let Some(j) = json {
+        inputs.push(format!(
+            "parameter {} ({}) is one JSON object that holds every property the statement reads ({}), each with a non-null value of the type the statement reads it as that the column it is assigned to takes",
+            j.param,
+            names(j.param),
+            j.keys.join(", ")
+        ));
     }
     let table = s.table.clone().unwrap_or_default();
     if !rows.is_empty() {
@@ -1273,7 +1542,11 @@ fn describe(
     } else {
         format!("When {}, ", inputs.join(" and "))
     };
-    let col_names: Vec<&str> = cols.iter().map(|c| c.0.as_str()).collect();
+    let col_names: Vec<&str> = cols
+        .iter()
+        .map(|c| c.0.as_str())
+        .filter(|c| !s.unknown.contains(*c))
+        .collect();
     let effect = match (oa, ob) {
         (Obs::Rows(x), Obs::Rows(y)) if s.what == What::Delete => {
             let gone = |left: &Vec<Vec<V>>| rows.len() - left.len();
@@ -1328,6 +1601,22 @@ fn describe(
                 show(y)
             )
         }
+        (Obs::Values(x), Obs::Values(y)) => {
+            let targets: Vec<String> = s
+                .targets
+                .iter()
+                .filter_map(|t| t.strip_prefix('p')?.parse().ok())
+                .map(names)
+                .collect();
+            format!(
+                "{} sets ({}) to {} and {} sets them to {}",
+                sa.name,
+                targets.join(", "),
+                show_tuple(x),
+                sb.name,
+                show_tuple(y)
+            )
+        }
         (Obs::Value(x), Obs::Value(y)) => format!(
             "{} returns {} and {} returns {}",
             sa.name,
@@ -1349,5 +1638,51 @@ fn count(n: usize) -> String {
         0 => "no row".into(),
         1 => "1 row".into(),
         n => format!("{n} rows"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The type table of `takes`. `canon` casts most mismatched assignments
+    /// when the catalog is known, so the pairs are checked here directly.
+    #[test]
+    fn a_column_takes_only_its_own_family() {
+        let ty = |fam, len| Ty {
+            fam,
+            len,
+            scale: None,
+        };
+        for (column, read_as) in [
+            (ty(Fam::Char, Some(5)), "str:50"),
+            (ty(Fam::VarChar, Some(1)), "str:max"),
+            (ty(Fam::VarChar, None), "str:50"),
+            (ty(Fam::Int, Some(8)), "int"),
+            (ty(Fam::Int, Some(1)), "bigint"),
+            (ty(Fam::Exact, Some(2)), "int"),
+            (ty(Fam::Float, Some(24)), "bigint"),
+            (ty(Fam::Exact, Some(2)), "dec:12:2"),
+            (ty(Fam::Float, Some(53)), "dec:12:2"),
+            (ty(Fam::Date, None), "date"),
+            (ty(Fam::Bool, None), "bool"),
+            (ty(Fam::Int, Some(1)), "bool"),
+        ] {
+            assert!(takes(column, read_as), "{column:?} {read_as}");
+        }
+        for (column, read_as) in [
+            (ty(Fam::Int, Some(32)), "date"),
+            (ty(Fam::Int, Some(32)), "str:50"),
+            (ty(Fam::Int, Some(32)), "dec:12:2"),
+            (ty(Fam::Int, Some(32)), "bool"),
+            (ty(Fam::VarChar, Some(100)), "int"),
+            (ty(Fam::Timestamp, Some(6)), "date"),
+            (ty(Fam::Date, None), "str:10"),
+            (ty(Fam::Text, None), "str:50"),
+            (ty(Fam::Uuid, None), "str:50"),
+            (ty(Fam::Other, None), "int"),
+        ] {
+            assert!(!takes(column, read_as), "{column:?} {read_as}");
+        }
     }
 }

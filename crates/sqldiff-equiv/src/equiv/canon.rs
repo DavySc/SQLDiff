@@ -7191,20 +7191,64 @@ impl<'a> Canon<'a> {
         }
     }
 
-    /// `scalar(query, on-several-rows, on-zero-rows)`.
+    /// `scalar(query, on-several-rows, on-zero-rows)`. The first marker is
+    /// "n/a" when the query cannot give several rows, and ends in "?" when
+    /// that is not known.
     fn scalar(&mut self, q: Term, many: &str, zero: &str) -> Term {
         if exactly_one(&q) {
             return n("scalar", vec![q, a("n/a"), a("n/a")]);
         }
         let many = if self.at_most_one(&q) {
             "n/a".to_string()
-        } else if self.uniqueness_known(&q) {
+        } else if self.uniqueness_known(&q) && !self.mentions_key(&q) {
             many.to_string()
         } else {
             // Without catalog facts for the table, "several rows" may be impossible.
             format!("{many}?")
         };
         n("scalar", vec![q, a(many), a(zero)])
+    }
+
+    /// The filter mentions every column of some unique key of the only
+    /// table, though `at_most_one` did not find the key fixed by plain
+    /// equalities: `NOT (id <> @p)`, `id >= @p AND id <= @p`. Whether several
+    /// rows can qualify is then unknown. A top-level equality under another
+    /// collation than the key's (`UPPER(c) = UPPER(@p)`) does not count: it
+    /// can match several keys.
+    fn mentions_key(&self, q: &Term) -> bool {
+        let (Some(Term::N(_, from)), Some(w)) = (q.kid(2), q.kid(3)) else {
+            return false;
+        };
+        let [f] = from.as_slice() else { return false };
+        let Some(table) = f.kid(0).and_then(Term::atom).filter(|_| f.is("t")) else {
+            return false;
+        };
+        let own = if self.d == Dialect::Tsql { "ci" } else { "cs" };
+        let folded = |c: &Term| {
+            c.is("strcmp")
+                && c.kid(0).and_then(Term::atom) == Some("=")
+                && c.kid(1).and_then(Term::atom) != Some(own)
+        };
+        let conj = if w.is("and") {
+            w.kids()
+        } else {
+            std::slice::from_ref(w)
+        };
+        // `any` visits every subterm while the predicate stays false.
+        let cols = std::cell::RefCell::new(Vec::new());
+        for c in conj.iter().filter(|c| !folded(c)) {
+            c.any(&|s| {
+                if s.is("col") && s.kid(0).and_then(Term::atom) == Some(table) {
+                    if let Some(c) = s.kid(1).and_then(Term::atom) {
+                        cols.borrow_mut().push(c.to_string());
+                    }
+                }
+                false
+            });
+        }
+        self.schema
+            .table(Self::base_table(table))
+            .is_some_and(|t| t.is_unique(&cols.borrow()))
     }
 
     /// The query reads one table that the catalog describes.
@@ -9841,7 +9885,7 @@ fn exactly_one(q: &Term) -> bool {
 }
 
 /// An aggregate call in this expression, outside any subquery.
-fn aggregates(t: &Term) -> bool {
+pub(super) fn aggregates(t: &Term) -> bool {
     // An aggregate OVER () keeps every row.
     if t.is("q") || t.is("win") {
         return false;

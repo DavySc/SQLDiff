@@ -1,0 +1,27 @@
+ |item_id|name|qty
+-|-------|----|---
+eq|0|a|2
+ |item_id|name|qty
+-|-------|----|---
+ne|0|z|1
+ | | | | | | | | 
+-|-|-|-|-|-|-|-|-
+lax|1|a|a|0|0|.000|2020-01-01|1
+ | | | | 
+-|-|-|-|-
+strict|1|a|0|2020-01-01
+ | 
+-|-
+empty object|0
+Msg 245, Level 16, State 1, Server e40f16a6cd7d, Line 2
+Conversion failed when converting the nvarchar value 'x' to data type int.
+ |c|v|nv|ti|si|i|bi|b|d|f|r|dt
+-|-|-|--|--|--|-|--|-|-|-|-|--
+takes|a    |a|a|0|0|0|0|0|.00|0.0|0.0|2020-01-01
+ |d|b|f
+-|-|-|-
+takes more|.00|0|0.0
+Msg 206, Level 16, State 2, Server e40f16a6cd7d, Line 2
+Operand type clash: date is incompatible with int
+Msg 206, Level 16, State 2, Server e40f16a6cd7d, Line 1
+Operand type clash: date is incompatible with int

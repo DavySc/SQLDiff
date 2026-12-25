@@ -611,8 +611,16 @@ short ASCII words (no blanks, so case-insensitive and blank-padded
 comparisons agree with the others), and opaque values that are only copied.
 Results it compares: the rows a DELETE or UPDATE leaves, the row an INSERT
 adds, the rows a query returns (TOP / LIMIT only with fewer qualifying rows),
-a returned value (a function's looked-up value, single row or none), and an
-OUT parameter that nothing reads or sets later. Anything else (joins,
+a returned value (a function's looked-up value, single row or none), and
+OUT parameters that nothing reads or sets later. `SELECT` setting several of
+them is compared only when exactly one row qualifies (with none, each keeps a
+value that need not be the same on both sides). `UPDATE … FROM OPENJSON` of
+one document parameter is run for one kind of document, an object holding
+every property the statement reads, which gives one source row on both sides;
+the columns set from it are left out of what is compared, and each must be
+known from the catalogs of both sides to take the type its property is read
+as, or nothing is claimed: a `date` read into an `int` column fails both
+statements for every document (`eval/builtins/2026-12-25-witness/`). Anything else (joins,
 subqueries next to a table, grouping, string ordering, casts to non-numbers,
 local variables, temporary tables) stays "unknown". Two-row worlds differ in
 every column and hold no NULL in the first row, so no unique key over those
