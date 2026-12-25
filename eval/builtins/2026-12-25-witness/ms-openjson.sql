@@ -33,3 +33,36 @@ GO
 UPDATE #takes SET i = j.dt FROM OPENJSON(N'{"dt":"2020-01-01"}') WITH (dt date) AS j WHERE 1 = 1;
 GO
 UPDATE #takes SET i = j.dt FROM OPENJSON(N'{"dt":"2020-01-01"}') WITH (dt date) AS j WHERE 1 = 0;
+GO
+-- a document value wrapped in a conversion or a null replacement: every value
+-- the search picks (a one-letter string, 0, a date, false) is non-null, so
+-- ISNULL and COALESCE return it
+CREATE TABLE #w (id int, v varchar(20) NOT NULL, cs nvarchar(20) COLLATE Latin1_General_CS_AS, c char(3), n int, ti tinyint, m decimal(38,38), f float, sm smallmoney, b bit, dt date);
+INSERT #w VALUES (0, 'z', 'z', 'z', 1, 1, 0.5, 1, 1, 1, '2001-02-03'), (1, 'y', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+DECLARE @D nvarchar(max) = N'{"s":"a","i":0,"n":0,"dt":"2020-01-01","t":false}';
+UPDATE #w SET v = j.s, cs = j.s, c = j.s FROM OPENJSON(@D) WITH (s nvarchar(50)) AS j;
+SELECT 'converted', id, v, cs, c FROM #w ORDER BY id;
+UPDATE #w SET v = ISNULL(j.s, #w.v), cs = ISNULL(j.s, #w.cs), c = ISNULL(j.s, #w.c), n = ISNULL(j.i, #w.n), ti = ISNULL(j.i, #w.ti), m = ISNULL(j.n, #w.m), f = ISNULL(j.i, #w.f), sm = ISNULL(j.i, #w.sm), b = ISNULL(j.t, #w.b), dt = ISNULL(j.dt, #w.dt)
+FROM OPENJSON(@D) WITH (s nvarchar(50), i int, n decimal(2,2), dt date, t bit) AS j;
+SELECT 'isnull', id, v, cs, c, n, ti, m, f, sm, b, dt FROM #w ORDER BY id;
+UPDATE #w SET v = COALESCE(j.s, #w.v), cs = COALESCE(j.s, #w.cs), c = COALESCE(j.s, #w.c), n = COALESCE(j.i, #w.n), ti = COALESCE(j.i, #w.ti), m = COALESCE(j.n, #w.m), f = COALESCE(j.i, #w.f), sm = COALESCE(j.i, #w.sm), b = COALESCE(j.t, #w.b), dt = COALESCE(j.dt, #w.dt)
+FROM OPENJSON(@D) WITH (s nvarchar(50), i int, n decimal(2,2), dt date, t bit) AS j;
+SELECT 'coalesce', id, v, cs, c, n, ti, m, f, sm, b, dt FROM #w ORDER BY id;
+UPDATE #w SET v = COALESCE(j.s, NULL), n = ISNULL(j.i, NULL) FROM OPENJSON(@D) WITH (s nvarchar(50), i int) AS j;
+SELECT 'null replacement', id, v, n FROM #w ORDER BY id;
+GO
+-- refused replacements that fail although the document value is not null
+CREATE TABLE #r (v varchar(20), n int);
+INSERT #r VALUES ('z', 1);
+GO
+UPDATE #r SET v = COALESCE(j.s, #r.n) FROM OPENJSON(N'{"s":"a"}') WITH (s nvarchar(50)) AS j;
+GO
+UPDATE #r SET v = COALESCE(j.s, 0) FROM OPENJSON(N'{"s":"a"}') WITH (s nvarchar(50)) AS j;
+GO
+UPDATE #r SET n = COALESCE(j.i, 'x') FROM OPENJSON(N'{"i":0}') WITH (i int) AS j;
+SELECT 'literal of another family', v, n FROM #r;
+GO
+UPDATE #r SET n = 100 / j.i FROM OPENJSON(N'{"i":0}') WITH (i int) AS j;
+GO
+UPDATE #r SET v = j.s FROM OPENJSON(N'{"s":"abcdefghijklmnopqrstu"}') WITH (s nvarchar(50)) AS j;
+GO

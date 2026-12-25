@@ -17,6 +17,15 @@ PostgreSQL 18.7. `ms-*.sql` ran with `sqlcmd -I -W -s'|'`, `pg-*.sql` with
   whatever rows the filter keeps (Msg 206; PostgreSQL "column is of type
   integer but expression is of type date"), so the search gives up there.
 
+  A document value wrapped as `xwit::passed_on` admits updates without error:
+  converted by the store (`nvarchar(50)` into `varchar(20)`, `char(3)` and a
+  column of another collation), or with `ISNULL` / `COALESCE` replacing NULL by
+  the target column or by NULL, for every column type above, NULL or not.
+  Refused wrappings that fail although the property is not NULL: `COALESCE`
+  with a number column or literal next to a string (both engines; SQL Server
+  Msg 245), `COALESCE(j.i, 'x')` into an `int` column (PostgreSQL only: SQL
+  Server updates), and `100 / j.i` for 0.
+
 ## Date and time literals (`temporal`)
 
 `equiv::xwit` treats a column that both statements only compare for equality

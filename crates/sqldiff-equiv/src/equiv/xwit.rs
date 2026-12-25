@@ -27,7 +27,7 @@ use sqldiff_syntax::Dialect;
 
 use super::lower::Unit;
 use super::schema::{Fam, Schema, Ty};
-use super::term::Term;
+use super::term::{self, Term};
 use crate::model::Assumption;
 
 pub fn witness_data() -> Assumption {
@@ -626,6 +626,13 @@ fn dcast_int(t: &Term) -> Option<i64> {
 
 /// Largest value of a numeric conversion target `(ty Fam len scale)`.
 fn conv_max(t: &Term) -> Option<i64> {
+    // `int_max` gives None for every other family.
+    int_max(&ty_of(t)?)
+}
+
+/// The type a `(ty Fam len scale)` term names, of the families a conversion
+/// the witness evaluates or passes over can have.
+fn ty_of(t: &Term) -> Option<Ty> {
     if !t.is("ty") {
         return None;
     }
@@ -634,10 +641,14 @@ fn conv_max(t: &Term) -> Option<i64> {
         "Int" => Fam::Int,
         "Exact" => Fam::Exact,
         "Float" => Fam::Float,
+        "Char" => Fam::Char,
+        "VarChar" => Fam::VarChar,
+        "Date" => Fam::Date,
+        "Bool" => Fam::Bool,
         _ => return None,
     };
     let n = |i: usize| k.get(i).and_then(Term::atom).and_then(|x| x.parse().ok());
-    int_max(&Ty {
+    Some(Ty {
         fam,
         len: n(1),
         scale: n(2),
@@ -796,7 +807,9 @@ fn unhex(s: &str) -> Option<String> {
 /// reads, in both dialects and without error. One value per WITH type does for
 /// every column admitted here: a one-letter string, 0, a date, false. Pairs
 /// of one family only; anything else, such as a number into a string column,
-/// a date into a timestamp or T-SQL `text`, is not claimed.
+/// a date into a timestamp or T-SQL `text`, is not claimed. The same table
+/// decides which `conv` targets that value passes (`passed_on`): the value
+/// stays what it was, a string at most blank-padded in CHAR.
 fn takes(column: Ty, read_as: &str) -> bool {
     match read_as.split(':').next() {
         Some("str") => {
@@ -811,6 +824,45 @@ fn takes(column: Ty, read_as: &str) -> bool {
             column.fam == Fam::Bool || (column.fam == Fam::Int && column.len == Some(1))
         }
         _ => false,
+    }
+}
+
+/// The type (`jc`'s tag) of the OPENJSON column of source `source` whose value
+/// the assigned value `v` passes on when that column is not NULL, without
+/// failing for the witness's value of that type (`takes`); `cols` is the
+/// source's column list and `column` the target column `v` is assigned to.
+/// None for any other value. `v` is the source column itself, or it under any
+/// number of:
+/// - `conv`, the conversion a store implies, which canon writes only where
+///   the dialects convert alike (a dialect's own is `dcast`, a dropped
+///   fraction an inner `trunc`, an explicit one `cast`: none is admitted), to
+///   a type `takes` says the value passes;
+/// - `coalesce(value, column)` or `coalesce(value, NULL)`, which `COALESCE`
+///   and an `ISNULL` that cuts nothing lower to: the result is the first
+///   argument's value, and the other has the target column's type or none, so
+///   the two meet in that column's family (`takes`, checked by the caller).
+///   Another column or a literal could decide the result type and make the
+///   statement fail on a value it never returns (`COALESCE('a', 0)`), and a
+///   column in first place gives its own value.
+fn passed_on<'t>(v: &Term, source: &str, column: &Term, cols: &'t Term) -> Option<&'t str> {
+    if v.is("col") {
+        (v.kid(0).and_then(Term::atom) == Some(source)).then_some(())?;
+        let jc = cols.kids().iter().find(|c| c.kid(0) == v.kid(1))?;
+        return jc.kid(3).and_then(Term::atom);
+    }
+    match v.kids() {
+        [ty, x] if v.is("conv") => {
+            let read_as = passed_on(x, source, column, cols)?;
+            takes(ty_of(ty)?, read_as).then_some(read_as)
+        }
+        [f, x, other]
+            if v.is("fn")
+                && f.atom() == Some("coalesce")
+                && (other == column || other.atom() == Some("null")) =>
+        {
+            passed_on(x, source, column, cols)
+        }
+        _ => None,
     }
 }
 
@@ -840,9 +892,13 @@ fn takes(column: Ty, read_as: &str) -> bool {
 /// What the assigned columns then hold is not computed: they are left out of
 /// the rows compared on both sides (two row sets that differ without them
 /// differ with them). That no constraint or trigger rejects the document's
-/// values is part of ASM-WITNESS-DATA. So a value read from the document must
-/// be the bare source column, the same on both sides, and the document may
-/// reach the statement only through this one source.
+/// values is part of ASM-WITNESS-DATA. It is enough that computing them cannot
+/// fail for the chosen document, so a value read from the document must, on
+/// both sides, pass a source column on (`passed_on`: bare, converted, or with
+/// the target column or NULL as its replacement), every conversion on the way
+/// taking the chosen value; the two sides' values must be equal to the
+/// comparison (`compare::compare_across`), and the document may reach the
+/// statement only through this one source.
 fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<Option<Json>> {
     let Some(from) = a.from else {
         return Ok(None);
@@ -903,16 +959,24 @@ fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<O
         if !reads(x) && !reads(y) {
             continue;
         }
-        if x != y || !x.is("col") {
-            return Err(format!("{col} is computed from the JSON document"));
-        }
-        let read_as = cols
-            .kids()
-            .iter()
-            .find(|c| c.kid(0) == x.kid(1))
-            .and_then(|c| c.kid(3))
-            .and_then(Term::atom)
-            .ok_or("OPENJSON column")?;
+        let [da, db] = sides.map(|s| s.unit.dialect);
+        let column_term = term::n(
+            "col",
+            vec![
+                term::a(a.table.clone().unwrap_or_default()),
+                term::a(col.clone()),
+            ],
+        );
+        // The comparison must accept the two values as equal, so both read
+        // the same source column.
+        let read_as = passed_on(x, table, &column_term, cols)
+            .filter(|_| passed_on(y, table, &column_term, cols).is_some())
+            .filter(|_| {
+                super::compare::compare_across(x, y, da, db)
+                    .mismatches
+                    .is_empty()
+            })
+            .ok_or_else(|| format!("{col} is computed from the JSON document"))?;
         for side in sides {
             let column = side.schema.table(target).and_then(|t| t.column(col));
             let Some(column) = column else {
@@ -1425,7 +1489,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         if !out(sa) || !out(sb) {
             return Err("assignment to other than an OUT parameter".into());
         }
-        let sym = super::term::n("sym", vec![super::term::a(t.clone())]);
+        let sym = term::n("sym", vec![term::a(t.clone())]);
         if others
             .iter()
             .flat_map(|l| l.iter())
@@ -1860,6 +1924,41 @@ mod tests {
             (ty(Fam::Other, None), "int"),
         ] {
             assert!(!takes(column, read_as), "{column:?} {read_as}");
+        }
+    }
+
+    /// A store's conversion is passed over only to a type the witness's value
+    /// of the source column surely converts to. Canon writes the target
+    /// column's type there, which `json_source` checks too, so this is
+    /// tested on the terms.
+    #[test]
+    fn passed_on_checks_each_conversion() {
+        let cols = term::n(
+            "cols",
+            vec![term::n(
+                "jc",
+                ["c", "key:63", "lax", "str:50"].map(term::a).to_vec(),
+            )],
+        );
+        let source = term::n("col", vec![term::a("oj:j"), term::a("c")]);
+        let column = term::n("col", vec![term::a("t"), term::a("c")]);
+        let conv = |fam: &str, len: &str| {
+            let ty = term::n("ty", [fam, len, "-"].map(term::a).to_vec());
+            term::n("conv", vec![ty, source.clone()])
+        };
+        let pass = |v: &Term| passed_on(v, "oj:j", &column, &cols);
+        assert_eq!(pass(&source), Some("str:50"));
+        // The table's column of the same name is not the source's.
+        assert_eq!(pass(&column), None);
+        assert_eq!(pass(&conv("VarChar", "1")), Some("str:50"));
+        assert_eq!(pass(&conv("Char", "20")), Some("str:50"));
+        for (fam, len) in [
+            ("Int", "32"),
+            ("Date", "-"),
+            ("VarChar", "0"),
+            ("Uuid", "-"),
+        ] {
+            assert_eq!(pass(&conv(fam, len)), None, "{fam}");
         }
     }
 }

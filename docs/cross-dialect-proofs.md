@@ -620,7 +620,16 @@ every property the statement reads, which gives one source row on both sides;
 the columns set from it are left out of what is compared, and each must be
 known from the catalogs of both sides to take the type its property is read
 as, or nothing is claimed: a `date` read into an `int` column fails both
-statements for every document (`eval/builtins/2026-12-25-witness/`). Anything else (joins,
+statements for every document. A value set from the document may only pass a
+source column on: the column itself, converted as a store converts it, or with
+`ISNULL` / `COALESCE` replacing a NULL by the target column or by NULL, and
+the two sides' values must compare as equal. The document's property is not
+NULL, so the replacement is never used, and it has the column's own type, so it
+cannot make the statement fail. Another column or a literal can
+(`COALESCE` of a string and 0 is a conversion error in SQL Server though the
+string is returned), and so can arithmetic; an `ISNULL` that would cut the
+replacement to a shorter type is a different value from `COALESCE`. These give
+up (`eval/builtins/2026-12-25-witness/`). Anything else (joins,
 subqueries next to a table, grouping, string ordering, casts to non-numbers,
 local variables, temporary tables) stays "unknown". Two-row worlds differ in
 every column and hold no NULL in the first row, so no unique key over those

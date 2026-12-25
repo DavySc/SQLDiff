@@ -23,3 +23,27 @@ ERROR:  column "i" is of type integer but expression is of type date
 LINE 1: UPDATE takes SET i = j.dt FROM (SELECT CAST('2020-01-01' AS ...
                              ^
 HINT:  You will need to rewrite or cast the expression.
+CREATE TABLE
+INSERT 0 2
+UPDATE 2
+converted|0|a|a|a  
+converted|1|a|a|a  
+UPDATE 2
+coalesce|0|a|a|a  |0|0.00000000000000000000000000000000000000|0|f|2020-01-01
+coalesce|1|a|a|a  |0|0.00000000000000000000000000000000000000|0|f|2020-01-01
+UPDATE 2
+null replacement|0|a|0
+null replacement|1|a|0
+CREATE TABLE
+INSERT 0 1
+ERROR:  COALESCE types character varying and integer cannot be matched
+LINE 1: UPDATE r SET v = COALESCE(j.s, r.n) FROM (SELECT CAST('a' AS...
+                                       ^
+ERROR:  COALESCE types character varying and integer cannot be matched
+LINE 1: UPDATE r SET v = COALESCE(j.s, 0) FROM (SELECT CAST('a' AS v...
+                                       ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: UPDATE r SET n = COALESCE(j.i, 'x') FROM (SELECT CAST('0' AS...
+                                       ^
+ERROR:  division by zero
+ERROR:  value too long for type character varying(20)
