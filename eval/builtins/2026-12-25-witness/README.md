@@ -11,4 +11,8 @@ PostgreSQL 18.7. `ms-*.sql` ran with `sqlcmd -I -W -s'|'`, `pg-*.sql` with
   from a world without exactly one row.
 - `openjson`: an object that holds every property gives one source row on both
   sides, with lax and strict paths and every column type the term admits; `{}`
-  gives none. One property read as two types can fail both statements.
+  gives none. One property read as two types can fail both statements. Every pairing of a WITH type and a column type
+  the search admits (`xwit::takes`) updates without error. A type the column
+  cannot take (`date` into `int`) fails both statements on both engines,
+  whatever rows the filter keeps (Msg 206; PostgreSQL "column is of type
+  integer but expression is of type date"), so the search gives up there.

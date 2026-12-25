@@ -18,3 +18,18 @@ SELECT 'empty object', COUNT(*) FROM OPENJSON(N'{}') WITH (s nvarchar(1));
 GO
 -- one property read as two types: no value of it suits both
 SELECT 'two types', * FROM OPENJSON(N'{"a":"x"}') WITH (s nvarchar(5) '$.a', i int '$.a');
+GO
+-- every pairing of a WITH type and a column type the search admits (`takes`)
+CREATE TABLE #takes (c char(5), v varchar(1), nv nvarchar(max), ti tinyint, si smallint, i int, bi bigint, b bit, d decimal(2,2), f float, r real, dt date);
+INSERT #takes DEFAULT VALUES;
+UPDATE #takes SET c = j.s, v = j.s, nv = j.s, ti = j.i, si = j.i, i = j.l, bi = j.l, b = j.t, d = j.n, f = j.i, r = j.n, dt = j.dt
+FROM OPENJSON(N'{"s":"a","i":0,"l":0,"n":0,"dt":"2020-01-01","t":false}') WITH (s nvarchar(50), i int, l bigint, n decimal(12,2), dt date, t bit) AS j;
+SELECT 'takes', * FROM #takes;
+-- the other numeric pairings
+UPDATE #takes SET d = j.i, b = j.i, f = j.n FROM OPENJSON(N'{"i":0,"n":0}') WITH (i int, n decimal(12,2)) AS j;
+SELECT 'takes more', d, b, f FROM #takes;
+GO
+-- a type the column cannot take: the statement fails whatever rows the filter keeps
+UPDATE #takes SET i = j.dt FROM OPENJSON(N'{"dt":"2020-01-01"}') WITH (dt date) AS j WHERE 1 = 1;
+GO
+UPDATE #takes SET i = j.dt FROM OPENJSON(N'{"dt":"2020-01-01"}') WITH (dt date) AS j WHERE 1 = 0;

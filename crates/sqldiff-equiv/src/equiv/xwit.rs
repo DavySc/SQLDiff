@@ -629,6 +629,29 @@ fn unhex(s: &str) -> Option<String> {
     String::from_utf8(b).ok()
 }
 
+/// Whether a column of type `column` certainly takes some non-null value an
+/// OPENJSON column of type `read_as` (the `jc` term's type, `json_type_tag`)
+/// reads, in both dialects and without error. One value per WITH type does for
+/// every column admitted here: a one-letter string, 0, a date, false. Pairs
+/// of one family only; anything else, such as a number into a string column,
+/// a date into a timestamp or T-SQL `text`, is not claimed.
+fn takes(column: Ty, read_as: &str) -> bool {
+    match read_as.split(':').next() {
+        Some("str") => {
+            matches!(column.fam, Fam::Char | Fam::VarChar) && column.len.map_or(true, |l| l >= 1)
+        }
+        // 0 is in every integer type's range, T-SQL tinyint and bit included.
+        Some("int" | "bigint") => matches!(column.fam, Fam::Int | Fam::Exact | Fam::Float),
+        Some("dec") => matches!(column.fam, Fam::Exact | Fam::Float),
+        Some("date") => column.fam == Fam::Date,
+        // PostgreSQL boolean, or T-SQL bit (an integer of one bit).
+        Some("bool") => {
+            column.fam == Fam::Bool || (column.fam == Fam::Int && column.len == Some(1))
+        }
+        _ => false,
+    }
+}
+
 /// Admits a pair of `UPDATE t SET … FROM OPENJSON(@doc) WITH (…) WHERE …`
 /// and takes the columns assigned from the document out of the comparison.
 ///
@@ -644,12 +667,20 @@ fn unhex(s: &str) -> Option<String> {
 /// its type; two columns reading one property could ask two forms of it, so
 /// that is refused. Each row the filter keeps is then updated once.
 ///
+/// A column assigned from the document must be able to take such a value, or
+/// every such document fails both statements alike (a `date` into an `int`
+/// column) and there is no difference to show. So on both sides the target
+/// column's type must be known from the schema and take the WITH type without
+/// error for some value (`takes`), and the column must not be an identity,
+/// generated or period column. The document can hold that value: a string
+/// short enough for a `varchar(10)` column read as `nvarchar(50)`, 0, a date.
+///
 /// What the assigned columns then hold is not computed: they are left out of
 /// the rows compared on both sides (two row sets that differ without them
-/// differ with them). That they accept the document's values is part of
-/// ASM-WITNESS-DATA. So a value read from the document must be the bare
-/// source column, the same on both sides, and the document may reach the
-/// statement only through this one source.
+/// differ with them). That no constraint or trigger rejects the document's
+/// values is part of ASM-WITNESS-DATA. So a value read from the document must
+/// be the bare source column, the same on both sides, and the document may
+/// reach the statement only through this one source.
 fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<Option<Json>> {
     let Some(from) = a.from else {
         return Ok(None);
@@ -704,12 +735,30 @@ fn json_source<'t>(a: &mut Stmt<'t>, b: &mut Stmt<'t>, sides: [&Side; 2]) -> R<O
         return Err("different updated columns".into());
     }
     let reads = |v: &Term| v.any(&|x| x.is("col") && x.kid(0).and_then(Term::atom) == Some(table));
+    let target = a.table.as_deref().ok_or("UPDATE without a table")?;
+    let target = target.rsplit_once('.').map_or(target, |x| x.1);
     for ((col, x), (_, y)) in a.sets.iter().zip(&b.sets) {
         if !reads(x) && !reads(y) {
             continue;
         }
         if x != y || !x.is("col") {
             return Err(format!("{col} is computed from the JSON document"));
+        }
+        let read_as = cols
+            .kids()
+            .iter()
+            .find(|c| c.kid(0) == x.kid(1))
+            .and_then(|c| c.kid(3))
+            .and_then(Term::atom)
+            .ok_or("OPENJSON column")?;
+        for side in sides {
+            let column = side.schema.table(target).and_then(|t| t.column(col));
+            let Some(column) = column else {
+                return Err(format!("the type of {col} is not known"));
+            };
+            if column.identity || column.generated || column.period || !takes(column.ty, read_as) {
+                return Err(format!("{col} may not take a {read_as} value"));
+            }
         }
         a.unknown.insert(col.clone());
     }
@@ -1469,7 +1518,7 @@ fn describe(
     }
     if let Some(j) = json {
         inputs.push(format!(
-            "parameter {} ({}) is one JSON object that holds every property the statement reads ({}), each with a non-null value of the type the statement reads it as",
+            "parameter {} ({}) is one JSON object that holds every property the statement reads ({}), each with a non-null value of the type the statement reads it as that the column it is assigned to takes",
             j.param,
             names(j.param),
             j.keys.join(", ")
@@ -1589,5 +1638,51 @@ fn count(n: usize) -> String {
         0 => "no row".into(),
         1 => "1 row".into(),
         n => format!("{n} rows"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The type table of `takes`. `canon` casts most mismatched assignments
+    /// when the catalog is known, so the pairs are checked here directly.
+    #[test]
+    fn a_column_takes_only_its_own_family() {
+        let ty = |fam, len| Ty {
+            fam,
+            len,
+            scale: None,
+        };
+        for (column, read_as) in [
+            (ty(Fam::Char, Some(5)), "str:50"),
+            (ty(Fam::VarChar, Some(1)), "str:max"),
+            (ty(Fam::VarChar, None), "str:50"),
+            (ty(Fam::Int, Some(8)), "int"),
+            (ty(Fam::Int, Some(1)), "bigint"),
+            (ty(Fam::Exact, Some(2)), "int"),
+            (ty(Fam::Float, Some(24)), "bigint"),
+            (ty(Fam::Exact, Some(2)), "dec:12:2"),
+            (ty(Fam::Float, Some(53)), "dec:12:2"),
+            (ty(Fam::Date, None), "date"),
+            (ty(Fam::Bool, None), "bool"),
+            (ty(Fam::Int, Some(1)), "bool"),
+        ] {
+            assert!(takes(column, read_as), "{column:?} {read_as}");
+        }
+        for (column, read_as) in [
+            (ty(Fam::Int, Some(32)), "date"),
+            (ty(Fam::Int, Some(32)), "str:50"),
+            (ty(Fam::Int, Some(32)), "dec:12:2"),
+            (ty(Fam::Int, Some(32)), "bool"),
+            (ty(Fam::VarChar, Some(100)), "int"),
+            (ty(Fam::Timestamp, Some(6)), "date"),
+            (ty(Fam::Date, None), "str:10"),
+            (ty(Fam::Text, None), "str:50"),
+            (ty(Fam::Uuid, None), "str:50"),
+            (ty(Fam::Other, None), "int"),
+        ] {
+            assert!(!takes(column, read_as), "{column:?} {read_as}");
+        }
     }
 }

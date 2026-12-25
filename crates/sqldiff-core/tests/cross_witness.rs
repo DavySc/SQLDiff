@@ -595,6 +595,24 @@ const WITH: &str = "name nvarchar(50)";
 const TS_SETS: &str = "name = j.name, qty = @Qty";
 const PG_SETS: &str = "name = j.name, qty = p_qty";
 
+/// An UPDATE from a document has a witness only with the column types known:
+/// none without the catalog.
+fn doc_different(a: &str, b: &str) -> String {
+    let r = run(a, T, b, P, false);
+    assert!(witness(&r).is_none(), "{:#?}", r.findings);
+    let r = run(a, T, b, P, true);
+    assert_eq!(
+        r.verdict(),
+        Verdict::Different,
+        "{:#?} {:?}",
+        r.findings,
+        r.unknown_reasons
+    );
+    let f = witness(&r).unwrap_or_else(|| panic!("no witness: {:#?}", r.findings));
+    assert!(ids(f).contains(&"ASM-WITNESS-DATA"));
+    f.witness.clone()
+}
+
 fn doc_pair(cond_a: &str, cond_b: &str) -> (String, String) {
     (ts_doc(TS_SETS, WITH, cond_a), pg_doc(PG_SETS, NAME, cond_b))
 }
@@ -602,7 +620,7 @@ fn doc_pair(cond_a: &str, cond_b: &str) -> (String, String) {
 #[test]
 fn update_from_a_json_document() {
     let (a, b) = doc_pair("item.item_id = @Id", "item.item_id <> p_id");
-    let w = different(&a, T, &b, P);
+    let w = doc_different(&a, &b);
     assert!(
         w.contains("parameter 1 (doc / p_doc) is one JSON object that holds every property the statement reads (name)")
             && w.contains("(columns item_id, qty)"),
@@ -612,22 +630,20 @@ fn update_from_a_json_document() {
         "item.item_id = @Id AND item.qty > @Qty",
         "item.item_id = p_id OR item.qty > p_qty",
     );
-    different(&a, T, &b, P);
+    doc_different(&a, &b);
     // A column set from the document and read by the filter is not shown in
     // the result: its new value is unknown.
     let n = ("n", "n", "integer");
-    let w = different(
+    let w = doc_different(
         &ts_doc("flag = j.n, qty = @Qty", "n int", "item.flag = @Id"),
-        T,
         &pg_doc("flag = j.n, qty = p_qty", &[n], "item.flag <> p_id"),
-        P,
     );
     assert!(
         w.contains("afterwards item holds (<value 2>) on side A (T-SQL) and (<value 1>) on side B (PostgreSQL) (columns qty)"),
         "{w}"
     );
     let (a, _) = doc_pair("item.item_id = @Id", "");
-    different(&a, T, &pg_doc(PG_SETS, NAME, "1 = 1"), P);
+    doc_different(&a, &pg_doc(PG_SETS, NAME, "1 = 1"));
 }
 
 #[test]
@@ -647,6 +663,56 @@ fn update_from_a_json_document_rewritten() {
         &pg_doc("name = j.name", NAME, "item.item_id <> p_id"),
         P,
     );
+}
+
+/// A column that cannot take the type its document property is read as fails
+/// both statements for every document: they do not differ.
+#[test]
+fn update_from_a_json_document_into_an_ill_typed_column_gives_up() {
+    for (column, with, pg_ty) in [
+        ("qty", "date", "date"),
+        ("qty", "nvarchar(50)", "varchar(50)"),
+        ("name", "int", "integer"),
+        ("qty", "bit", "boolean"),
+    ] {
+        let sets = format!("{column} = j.v, flag = @Qty");
+        let pg_sets = format!("{column} = j.v, flag = p_qty");
+        no_witness(
+            &ts_doc(&sets, &format!("v {with}"), "item.item_id = @Id"),
+            T,
+            &pg_doc(&pg_sets, &[("v", "v", pg_ty)], "item.item_id <> p_id"),
+            P,
+        );
+    }
+}
+
+/// An identity column takes no value from an UPDATE.
+#[test]
+fn update_from_a_json_document_into_an_identity_column_gives_up() {
+    let catalog = |d, qty: &str| {
+        let ddl =
+            format!("CREATE TABLE item (item_id integer PRIMARY KEY, qty {qty}, flag integer);");
+        vec![Artifact::new("catalog.sql", d, ddl.as_str())]
+    };
+    let a = ts_doc("qty = j.n, flag = @Qty", "n int", "item.item_id = @Id");
+    let n = ("n", "n", "integer");
+    let b = pg_doc("qty = j.n, flag = p_qty", &[n], "item.item_id <> p_id");
+    let verdict = |ts_qty: &str, pg_qty: &str| {
+        let opts = Options {
+            catalog_a: catalog(T, ts_qty),
+            catalog_b: catalog(P, pg_qty),
+            ..Options::default()
+        };
+        let r = diff(
+            &Artifact::new("a.sql", T, &a),
+            &Artifact::new("b.sql", P, &b),
+            &opts,
+        );
+        witness(&r).is_some()
+    };
+    assert!(verdict("int", "integer"));
+    assert!(!verdict("int IDENTITY(1,1)", "integer"));
+    assert!(!verdict("int", "integer GENERATED ALWAYS AS IDENTITY"));
 }
 
 /// Each pair deletes its guard's ground: none may get a witness.
