@@ -1,4 +1,4 @@
-# Cross-dialect witnesses: assign-row and UPDATE … FROM OPENJSON
+# Cross-dialect witnesses: assign-row, UPDATE … FROM OPENJSON, date and time literals
 
 Probes behind `equiv::xwit` for `SELECT` assigning several OUT parameters and
 for `UPDATE … FROM OPENJSON`, run on SQL Server 2022 (16.0.4335.5) and
@@ -16,3 +16,19 @@ PostgreSQL 18.7. `ms-*.sql` ran with `sqlcmd -I -W -s'|'`, `pg-*.sql` with
   cannot take (`date` into `int`) fails both statements on both engines,
   whatever rows the filter keeps (Msg 206; PostgreSQL "column is of type
   integer but expression is of type date"), so the search gives up there.
+
+## Date and time literals (`temporal`)
+
+`equiv::xwit` treats a column that both statements only compare for equality
+with date or time literals as an abstract value: one of the literals, another
+value, or NULL. Same servers as above.
+
+- On a `datetime2(7)` / `timestamp(6)`, `date` and `time` column, `col = lit`
+  is true exactly for the stored literal's value, false for another value and
+  unknown for NULL; `<>` is its negation. Both engines agree.
+- A T-SQL `datetime` column holds a multiple of 10 ms, `smalldatetime` a
+  whole minute: the literal compares equal to it.
+- Refused, because the column stores another value than the literal's, so
+  `col = lit` is never true: `.999999` in `datetime` and `timestamp(3)`, a
+  seconds part in `smalldatetime`, a fraction in `datetime2(0)` and
+  `timestamp(0)`.

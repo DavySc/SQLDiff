@@ -15,12 +15,15 @@
 //! differently is an explicit part of the term. The evaluator only models
 //! terms whose meaning is the same in every dialect for the values it uses
 //! (integers, NULL, short ASCII strings without blanks, opaque values that
-//! are only copied), and gives up on anything else, so the search never
+//! are only copied, and date or time values that a column is only compared
+//! with for equality, `typed_columns`), and gives up on anything else, so the search never
 //! claims more than it can show. Values are chosen within the parameter and
 //! catalog types; what it cannot know without a catalog (column types,
 //! constraints, triggers) is stated as an assumption.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use sqldiff_syntax::Dialect;
 
 use super::lower::Unit;
 use super::schema::{Fam, Schema, Ty};
@@ -57,6 +60,71 @@ enum V {
     Str(String),
     /// A value of a type the witness does not need to know; only copied.
     Tok(u8),
+    /// A date or time column's value (`typed_columns`): the value of a
+    /// literal it is compared with, or None for a value different from all
+    /// of them.
+    Temporal(Option<Literal>),
+}
+
+/// A date or time literal as canon writes it, `(tval kind text)`: kind
+/// `date`, `time` or `ts`, and the one text its value has
+/// (`yyyy-mm-dd`, `hh:mm:ss[.f]`, `yyyy-mm-dd hh:mm:ss[.f]`, no trailing
+/// zeros in the fraction; `literal::convert` is the only producer), so two
+/// literals of a kind are the same value exactly when they are the same text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Literal {
+    kind: String,
+    text: String,
+}
+
+impl Literal {
+    fn of(t: &Term) -> Option<Literal> {
+        if !t.is("tval") || t.kids().len() != 2 {
+            return None;
+        }
+        let kind = t.kid(0)?.atom()?;
+        matches!(kind, "date" | "time" | "ts").then_some(())?;
+        Some(Literal {
+            kind: kind.to_string(),
+            text: t.kid(1)?.atom()?.to_string(),
+        })
+    }
+
+    /// Whether a column of type `ty` in dialect `d` can hold exactly this
+    /// value. Only the column's own family: a date literal for a date, a time
+    /// for a time, a timestamp for a timestamp without time zone, with at
+    /// least the literal's fraction digits. T-SQL datetime (1/300 s, from
+    /// 1753) surely holds multiples of 10 ms; smalldatetime whole minutes
+    /// from 1900 to 2078 (and a part of 2079, left out).
+    fn fits(&self, ty: &Ty, d: Dialect) -> bool {
+        let fraction = self.text.split_once('.').map_or(0, |x| x.1.len()) as u32;
+        let year: u32 = self.text.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+        match (self.kind.as_str(), ty.fam) {
+            ("date", Fam::Date) => true,
+            ("time", Fam::Time) => ty.len.is_some_and(|p| fraction <= p),
+            ("ts", Fam::Timestamp) => match ty.scale {
+                None => ty.len.is_some_and(|p| fraction <= p),
+                Some(300) => d == Dialect::Tsql && fraction <= 2 && year >= 1753,
+                Some(60) => {
+                    d == Dialect::Tsql
+                        && fraction == 0
+                        && self.text.ends_with(":00")
+                        && (1900..=2078).contains(&year)
+                }
+                Some(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn show(&self) -> String {
+        let kind = match self.kind.as_str() {
+            "date" => "DATE",
+            "time" => "TIME",
+            _ => "TIMESTAMP",
+        };
+        format!("{kind} '{}'", self.text)
+    }
 }
 
 impl V {
@@ -66,6 +134,8 @@ impl V {
             V::Int(i) => i.to_string(),
             V::Str(s) => format!("'{s}'"),
             V::Tok(k) => format!("<value {k}>"),
+            V::Temporal(Some(l)) => l.show(),
+            V::Temporal(None) => "another value".into(),
         }
     }
 }
@@ -133,6 +203,9 @@ struct Need {
     links: Vec<(Slot, Slot)>,
     ints: BTreeSet<i64>,
     strs: BTreeSet<String>,
+    /// Columns compared with date or time literals, and those literals
+    /// (`typed_columns` checks that they are used no other way).
+    temporal: BTreeMap<String, BTreeSet<Literal>>,
 }
 
 impl Need {
@@ -256,6 +329,15 @@ impl Need {
             "-" if t.atom().is_some() => Ok(()),
             "cmp" if kids.len() == 3 => {
                 op(&kids[0])?;
+                if let Some((col, lit)) = typed_cmp(t) {
+                    let Some(Slot::Col(c)) = self.slot(col)? else {
+                        return Err(
+                            "a date or time literal compared with other than a column".into()
+                        );
+                    };
+                    self.temporal.entry(c).or_default().insert(lit);
+                    return Ok(());
+                }
                 self.value(&kids[1], Kind::Num)?;
                 self.value(&kids[2], Kind::Num)
             }
@@ -338,6 +420,86 @@ fn op(t: &Term) -> R<&str> {
         Some(o @ ("=" | "<>" | "<" | ">" | "<=" | ">=")) => Ok(o),
         _ => Err("comparison operator".into()),
     }
+}
+
+/// `col = literal` or `col <> literal` (either order) on canon's terms: the
+/// column term and the date or time literal.
+fn typed_cmp(t: &Term) -> Option<(&Term, Literal)> {
+    let [o, x, y] = t.kids() else { return None };
+    if !t.is("cmp") || !matches!(o.atom(), Some("=" | "<>")) {
+        return None;
+    }
+    [(x, y), (y, x)]
+        .into_iter()
+        .find_map(|(c, l)| c.is("col").then(|| Literal::of(l).map(|l| (c, l)))?)
+}
+
+/// How many literals one column may be compared with.
+const MAX_LITERALS: usize = 8;
+
+/// The domains of the columns compared with date or time literals. Such a
+/// column is an abstract value: the value of one of the literals, another
+/// value, or NULL. That is every case its comparisons can tell apart, and
+/// "another value" exists, since a date, time or timestamp type holds far
+/// more than `MAX_LITERALS` values (the fewest, time(0), has 86,400). That
+/// only holds when:
+/// - the statements use the column nowhere else: not selected, assigned,
+///   set, ordered by, or compared with anything but such literals;
+/// - the catalogs of both sides give it a type that holds each literal's
+///   value (`Literal::fits`): a column that cannot hold one is never equal
+///   to it, so a row with that value is no possible row;
+/// - neither side fills it itself (computed or period column).
+fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(String, Vec<V>)>> {
+    let mut out = Vec::new();
+    let Some(table) = need.table.as_deref() else {
+        return Ok(out);
+    };
+    for (col, literals) in &need.temporal {
+        if literals.len() > MAX_LITERALS {
+            return Err(format!("{col} is compared with too many literals"));
+        }
+        let this = |t: &Term| {
+            t.is("col")
+                && t.kid(0).and_then(Term::atom) == Some(table)
+                && t.kid(1).and_then(Term::atom) == Some(col.as_str())
+        };
+        for t in terms {
+            let compared = t.count(&|x| typed_cmp(x).is_some_and(|(c, _)| this(c)));
+            let assigned = t.any(&|x| x.is("kv") && x.kid(0).and_then(Term::atom) == Some(col));
+            if assigned || t.count(&this) != compared {
+                return Err(format!(
+                    "{col} is used other than compared for equality with date or time literals"
+                ));
+            }
+        }
+        let (schema, name) = match table.rsplit_once('.') {
+            Some((s, n)) => (Some(s), n),
+            None => (None, table),
+        };
+        for side in sides {
+            let c = side
+                .schema
+                .table_exact(schema, name)
+                .and_then(|t| t.column(col))
+                .ok_or_else(|| format!("{col} is a column of unknown type"))?;
+            if c.generated || c.period {
+                return Err(format!("{col} is filled by the database"));
+            }
+            if let Some(l) = literals.iter().find(|l| !l.fits(&c.ty, side.unit.dialect)) {
+                return Err(format!("{col} may not hold the value of {}", l.show()));
+            }
+        }
+        let mut domain: Vec<V> = literals
+            .iter()
+            .map(|l| V::Temporal(Some(l.clone())))
+            .collect();
+        domain.push(V::Temporal(None));
+        if !not_null(sides, col, Some(table)) {
+            domain.push(V::Null);
+        }
+        out.push((col.clone(), domain));
+    }
+    Ok(out)
 }
 
 fn flag(t: &Term) -> R<bool> {
@@ -796,6 +958,9 @@ impl World<'_> {
         }
         match t.head() {
             "null" => Ok(V::Null),
+            "tval" => Literal::of(t)
+                .map(|l| V::Temporal(Some(l)))
+                .map_or_else(|| unsupported("literal"), Ok),
             "num" => num(t).map(V::Int).map_or_else(|| unsupported("number"), Ok),
             "str" => Ok(V::Str(t.kids()[0].atom().unwrap_or("").to_string())),
             "neg" => match self.value(&t.kids()[0], row)? {
@@ -860,6 +1025,15 @@ impl World<'_> {
         let ord = match (x, y) {
             (V::Null, _) | (_, V::Null) => return Ok(T3::U),
             (V::Int(a), V::Int(b)) => a.cmp(b),
+            // At least one side is a literal, so "another value" (None) is
+            // different from it.
+            (V::Temporal(a), V::Temporal(b)) if a.is_some() || b.is_some() => {
+                return match o {
+                    "=" => Ok(if a == b { T3::T } else { T3::F }),
+                    "<>" => Ok(if a == b { T3::F } else { T3::T }),
+                    _ => unsupported("ordering of dates or times"),
+                };
+            }
             _ => return unsupported("comparison of non-numbers"),
         };
         let r = match o {
@@ -1319,6 +1493,9 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
             }
         }
     }
+    cols.extend(typed_columns(&need, [x, y], sides)?);
+    // The order of a row's values in `tuple`.
+    cols.sort_by(|a, b| a.0.cmp(&b.0));
     let reads_rows = need.table.is_some() && a.what != What::Insert;
     let a = Stmt {
         table: need.table.clone(),
