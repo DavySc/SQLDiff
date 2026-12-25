@@ -30,12 +30,13 @@ writes `scoreboard.json`, `scoreboard.md` and `baseline.candidate.json`.
   that already differs detect nothing and are shown apart; "all mutants
   different" keeps the earlier number, which mixed the two. The table also
   gives the share among pairs that were equal before the edit.
-- **Catalogs**: every diff of the check gets the tree's table definitions
-  (`--catalog-a` the source files, `--catalog-b` the converted files of the
-  conversion report whose path matches `XWMUT_CATALOG`, default `/Tables/`;
-  empty passes none). The selection lives in `xwmut.py` only. Tables that did
-  not convert are missing from side B's catalog, which the engine reports as
-  different; that is why Db2 for i has almost no pair left to detect on.
+- **Catalogs**: every diff of the PostgreSQL check gets the tree's table and
+  function definitions (`--catalog-a` the source files, `--catalog-b` the
+  converted files of the conversion report whose path matches
+  `XWMUT_CATALOG`; `scoreboard.py` sets it per target in `XW_CATALOG`). The
+  Db2 for i check gets none: most of its tables do not convert, and a partial
+  catalog makes almost every unmutated pair different, leaving nothing to
+  detect on.
 - **Wall time** is a sum over runs, two runs at a time; not gated.
 
 Only wall time varies between runs of the same binary.

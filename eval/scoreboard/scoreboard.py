@@ -30,6 +30,11 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 CLEAN = ("converted", "assumptions")
 CORPORA = ["wwi-oltp", "wwi-dw", "wwi-samples", "ola", "sakila", "aw-oltp", "aw-dw"]
 TARGETS = ["postgres", "db2i"]
+# Which files of the WWI OLTP tree the cross-dialect check passes as catalogs
+# (xwmut.py, XWMUT_CATALOG): the table and function definitions for
+# PostgreSQL. None for Db2 for i: most of its tables do not convert, and with
+# a partial catalog almost every unmutated pair is already different.
+XW_CATALOG = {"postgres": "/(Tables|Functions)/", "db2i": ""}
 
 
 def sh(args, **kw):
@@ -157,7 +162,8 @@ def run(a):
     for t in TARGETS:
         p = subprocess.run([sys.executable, os.path.join(REPO, "eval/cross-dialect-witness/xwmut.py"),
                             os.path.join(src, "wwi-oltp") + "/", os.path.join(out, f"wwi-oltp-{t}"),
-                            "postgres" if t == "postgres" else "db2i", a.bin], capture_output=True, text=True)
+                            "postgres" if t == "postgres" else "db2i", a.bin], capture_output=True, text=True,
+                           env=dict(os.environ, XWMUT_CATALOG=XW_CATALOG[t]))
         if p.returncode:
             sys.exit(f"xwmut {t} failed: {p.stderr[-2000:]}")
         xw[t] = xw_rate(json.loads(p.stdout))
