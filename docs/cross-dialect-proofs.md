@@ -613,6 +613,14 @@ A column that is `bit` in the T-SQL catalog and `boolean` in the PostgreSQL
 one, and that both statements only compare with 0 or 1 (`=`, `<>`) or test
 for NULL, takes 0 / false, 1 / true and, when nullable, NULL; its witness
 carries `ASM-BIT-BOOLEAN-COLUMN`. Any other use of it gives up.
+A period column of a system-versioned table takes one value, the end of time
+of a current row, when it is the period's end, `datetime2(7)` on the T-SQL
+side and an ordinary `timestamp(6)` on the PostgreSQL side, each statement only
+compares it with `=` to its own side's end of time
+(`9999-12-31 23:59:59.9999999`, `…23:59:59.999999`) and only reads the table.
+The witness says that its rows are current rows and carries
+`ASM-END-OF-TIME`. A period start, another value or operator, a select item or
+ORDER BY key, `FOR SYSTEM_TIME` and a write give up.
 Results it compares: the rows a DELETE or UPDATE leaves, the row an INSERT
 adds, the rows a query returns (TOP / LIMIT only with fewer qualifying rows),
 a returned value (a function's looked-up value, single row or none), and
@@ -637,7 +645,9 @@ up (`eval/builtins/2026-12-25-witness/`). Anything else (joins,
 subqueries next to a table, grouping, string ordering, casts to non-numbers,
 local variables, temporary tables) stays "unknown". Two-row worlds differ in
 every column and hold no NULL in the first row, so no unique key over those
-columns is broken; worlds without NULL columns are tried first.
+columns is broken (a current row's period end is the same in both rows; with a
+unique key on that column alone there is one row); worlds without NULL columns
+are tried first.
 
 A witness is only searched for the one statement pair of a routine that is
 not proven equal, with every statement lowered and no control flow outside

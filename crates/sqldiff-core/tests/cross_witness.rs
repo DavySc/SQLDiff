@@ -1337,3 +1337,176 @@ fn a_bit_column_the_catalogs_do_not_pair_gives_up() {
         assert!(witness(&r).is_none(), "{ta} {pa}: {:#?}", r.findings);
     }
 }
+
+// ---- the period end of a current row ----------------------------------------
+
+const PERIOD_TS: &str = "CREATE TABLE item (item_id int PRIMARY KEY, flag int NULL,
+    vf datetime2(7) GENERATED ALWAYS AS ROW START NOT NULL,
+    vt datetime2(7) GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (vf, vt))
+    WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.item_history));";
+const PERIOD_PG: &str =
+    "CREATE TABLE item (item_id integer PRIMARY KEY, flag integer, vf timestamp NOT NULL, vt timestamp(6) NOT NULL);";
+
+const END7: &str = "'9999-12-31 23:59:59.9999999'";
+const END6: &str = "'9999-12-31 23:59:59.999999'";
+
+/// Two OUT parameters set from the one row of `item` that meets a condition:
+/// T-SQL's procedure and PostgreSQL's.
+fn period_pair(a: &str, b: &str) -> (String, String) {
+    (
+        ts_row(a).replace("@b = qty", "@b = flag"),
+        pg_row(b).replace("qty AS c2", "flag AS c2"),
+    )
+}
+
+fn period_report(ta: &str, pa: &str, a: &str, b: &str) -> Report {
+    let (a, b) = period_pair(a, b);
+    with_catalog_text(ta, pa, &a, &b)
+}
+
+/// The two routines' text against the two catalogs.
+fn with_catalog_text(ta: &str, pa: &str, a: &str, b: &str) -> Report {
+    let opts = Options {
+        catalog_a: vec![Artifact::new("catalog.sql", T, ta)],
+        catalog_b: vec![Artifact::new("catalog.sql", P, pa)],
+        ..Options::default()
+    };
+    diff(
+        &Artifact::new("a.sql", T, a),
+        &Artifact::new("b.sql", P, b),
+        &opts,
+    )
+}
+
+/// `flag = @Id` against `flag <> p_id`, each with its side's condition on the
+/// period.
+fn period_changed(ta: &str, pa: &str, a: &str, b: &str) -> Report {
+    period_report(
+        ta,
+        pa,
+        &format!("flag = @Id AND {a}"),
+        &format!("flag <> p_id AND {b}"),
+    )
+}
+
+fn period_no_witness(ta: &str, pa: &str, a: &str, b: &str) {
+    let r = period_changed(ta, pa, a, b);
+    assert!(witness(&r).is_none(), "{a} / {b}: {:#?}", r.findings);
+}
+
+#[test]
+fn the_period_end_of_a_current_row_is_end_of_time() {
+    let r = period_changed(
+        PERIOD_TS,
+        PERIOD_PG,
+        &format!("vt = {END7}"),
+        &format!("{END6} = vt"),
+    );
+    assert_eq!(r.verdict(), Verdict::Different, "{r:#?}");
+    let f = witness(&r).unwrap_or_else(|| panic!("no witness: {:#?}", r.findings));
+    assert!(ids(f).contains(&"ASM-WITNESS-DATA"));
+    assert!(ids(f).contains(&"ASM-END-OF-TIME"));
+    let w = &f.witness;
+    assert!(
+        w.contains("item holds the rows (flag = 1, item_id = <value 2>, vt = end of time) and (flag = 0, item_id = <value 1>, vt = end of time)")
+            && w.contains("each row is a current row, whose vt is TIMESTAMP '9999-12-31 23:59:59.9999999' on side A (T-SQL) and TIMESTAMP '9999-12-31 23:59:59.999999' on side B (PostgreSQL)")
+            && w.contains("sets (a / p_a, b / p_b) to (<value 1>, 0)")
+            && w.contains("sets them to (<value 2>, 1)"),
+        "{w}"
+    );
+}
+
+#[test]
+fn a_current_row_condition_rewritten_has_no_witness() {
+    for b in [
+        format!("vt = {END6} AND p_id = flag"),
+        format!("NOT (flag <> p_id) AND {END6} = vt"),
+        // Every row of the table is current, so dropping the condition
+        // changes nothing.
+        "flag = p_id".to_string(),
+    ] {
+        let r = period_report(
+            PERIOD_TS,
+            PERIOD_PG,
+            &format!("flag = @Id AND vt = {END7}"),
+            &b,
+        );
+        assert!(witness(&r).is_none(), "{b}: {:#?}", r.findings);
+    }
+}
+
+#[test]
+fn a_period_column_used_otherwise_gives_up() {
+    let (a, b) = (format!("vt = {END7}"), format!("vt = {END6}"));
+    let check = |a: &str, b: &str| period_no_witness(PERIOD_TS, PERIOD_PG, a, b);
+    // The start of the period.
+    check(&format!("vf = {END7}"), &format!("vf = {END6}"));
+    // Another value, or the other side's end of time.
+    check("vt = '2020-01-01'", "vt = '2020-01-01'");
+    check(&format!("vt = {END6}"), &b);
+    check(&a, &format!("vt = {END7}"));
+    // Another comparison, a null test, an ORDER BY.
+    check(&format!("vt <> {END7}"), &format!("vt <> {END6}"));
+    check(&format!("vt < {END7}"), &format!("vt < {END6}"));
+    check(
+        &format!("{a} AND vt IS NOT NULL"),
+        &format!("{b} AND vt IS NOT NULL"),
+    );
+    check(&format!("{a} ORDER BY vt"), &format!("{b} ORDER BY vt"));
+    // Read as of another time.
+    let (ta, pb) = period_pair(
+        &format!("flag = @Id AND {a}"),
+        &format!("flag <> p_id AND {b}"),
+    );
+    let r = with_catalog_text(
+        PERIOD_TS,
+        PERIOD_PG,
+        &ta.replace("FROM dbo.item", "FROM dbo.item FOR SYSTEM_TIME ALL"),
+        &pb,
+    );
+    assert!(witness(&r).is_none(), "{:#?}", r.findings);
+}
+
+#[test]
+fn a_written_period_table_gives_up() {
+    let opts = |a: &str, b: &str| with_catalog_text(PERIOD_TS, PERIOD_PG, &ts(a), &pg(b));
+    for (a, b) in [
+        ("DELETE FROM dbo.item", "DELETE FROM item"),
+        (
+            "UPDATE dbo.item SET flag = @Qty",
+            "UPDATE item SET flag = p_qty",
+        ),
+    ] {
+        let r = opts(
+            &format!("{a} WHERE item_id = @Id AND vt = {END7};"),
+            &format!("{b} WHERE item_id <> p_id AND vt = {END6};"),
+        );
+        assert!(witness(&r).is_none(), "{a}: {:#?}", r.findings);
+    }
+}
+
+#[test]
+fn a_period_column_the_catalogs_do_not_pair_gives_up() {
+    let (a, b) = (format!("vt = {END7}"), format!("vt = {END6}"));
+    assert!(witness(&period_changed(PERIOD_TS, PERIOD_PG, &a, &b)).is_some());
+    let pg_vt = |ty: &str| PERIOD_PG.replace("vt timestamp(6) NOT NULL", &format!("vt {ty}"));
+    for pa in [
+        // Cannot hold the value.
+        pg_vt("timestamp(3) NOT NULL"),
+        pg_vt("timestamptz NOT NULL"),
+        // Computed by the database.
+        pg_vt("timestamp GENERATED ALWAYS AS (NULL) STORED"),
+        // One current row per table: no two rows.
+        pg_vt("timestamp(6) NOT NULL UNIQUE"),
+    ] {
+        period_no_witness(PERIOD_TS, &pa, &a, &b);
+    }
+    // A period end that cannot hold T-SQL's end of time.
+    period_no_witness(
+        &PERIOD_TS.replace("datetime2(7)", "datetime2(3)"),
+        PERIOD_PG,
+        &a,
+        &b,
+    );
+}

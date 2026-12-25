@@ -1562,7 +1562,7 @@ sites = ["sqldiff-draft/src/tsql.rs"]
 
 [[assumption]]
 id = "ASM-WITNESS-DATA"
-statement = "The tables can hold the witness rows (a difference's witness, not an equality): their columns hold the numbers, strings, date and time values or NULLs the witness gives them, and a column the statement fills from a JSON document holds a value of the type the statement reads it as."
+statement = "The tables can hold the witness rows (a difference's witness, not an equality): their columns hold the numbers, strings, date and time values or NULLs the witness gives them, a row of a system-versioned table is a current row, whose period end is end of time on each side, and a column the statement fills from a JSON document holds a value of the type the statement reads it as."
 discharge = "nothing"
 fact = "The engine checking the witness against the catalog's constraints and triggers."
 sites = ["sqldiff-equiv/src/equiv/xwit.rs"]

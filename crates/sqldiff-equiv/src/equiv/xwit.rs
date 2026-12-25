@@ -16,9 +16,10 @@
 //! terms whose meaning is the same in every dialect for the values it uses
 //! (integers, NULL, short ASCII strings without blanks, opaque values that
 //! are only copied, date or time values that a column is only compared
-//! with for equality, `typed_columns`, and the 0 and 1 of a T-SQL bit
-//! column that is a PostgreSQL boolean, `bit_domain`), and gives up on
-//! anything else, so the search never claims more than it can show. Values are chosen within the parameter and
+//! with for equality, `typed_columns`, the 0 and 1 of a T-SQL bit column
+//! that is a PostgreSQL boolean, `bit_domain`, and the period end of a
+//! current row, `current_end`), and gives up on anything else, so the search
+//! never claims more than it can show. Values are chosen within the parameter and
 //! catalog types; what it cannot know without a catalog (column types,
 //! constraints, triggers) is stated as an assumption.
 
@@ -27,14 +28,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqldiff_syntax::Dialect;
 
 use super::lower::Unit;
-use super::schema::{Column, Fam, Schema, Ty};
+use super::schema::{Column, Fam, Schema, Table, Ty};
 use super::term::{self, Term};
 use crate::model::Assumption;
 
 pub fn witness_data() -> Assumption {
     Assumption::default(
         "ASM-WITNESS-DATA",
-        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings, date and time values or NULLs it gives them, a column the statement fills from a JSON document holds a value of the type the statement reads it as, and no constraint or trigger rejects or replaces the write",
+        "The tables can hold the witness rows: the columns it sets are ordinary columns that hold the numbers, strings, date and time values or NULLs it gives them, a row of a system-versioned table is a current row, whose period end is end of time on each side, a column the statement fills from a JSON document holds a value of the type the statement reads it as, and no constraint or trigger rejects or replaces the write",
     )
 }
 
@@ -68,7 +69,15 @@ enum V {
     /// A T-SQL bit column's 0 or 1, which is the PostgreSQL boolean column's
     /// false or true (`bit_domain`); only compared with 0 or 1.
     Bit(bool),
+    /// The period-end column of a current row (`current_end`): each side's
+    /// end of time, `END_TSQL` in SQL Server and `END_PG` in PostgreSQL.
+    CurrentEnd,
 }
+
+/// T-SQL's end of time, as a current row's `datetime2(7)` period end holds it.
+const END_TSQL: &str = "9999-12-31 23:59:59.9999999";
+/// The value it is in PostgreSQL (ASM-END-OF-TIME).
+const END_PG: &str = "9999-12-31 23:59:59.999999";
 
 /// A date or time literal as canon writes it, `(tval kind text)`: kind
 /// `date`, `time` or `ts`, and the one text its value has
@@ -142,6 +151,7 @@ impl V {
             V::Temporal(None) => "another value".into(),
             V::Bit(false) => "0 (false)".into(),
             V::Bit(true) => "1 (true)".into(),
+            V::CurrentEnd => "end of time".into(),
         }
     }
 }
@@ -455,7 +465,15 @@ const MAX_LITERALS: usize = 8;
 ///   value (`Literal::fits`): a column that cannot hold one is never equal
 ///   to it, so a row with that value is no possible row;
 /// - neither side fills it itself (computed or period column).
-fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(String, Vec<V>)>> {
+///
+/// A period column of a system-versioned table that meets the conditions of
+/// `current_end` instead holds that one value in every row.
+fn typed_columns(
+    what: What,
+    need: &Need,
+    terms: [&Term; 2],
+    sides: [&Side; 2],
+) -> R<Vec<(String, Vec<V>)>> {
     let mut out = Vec::new();
     let Some(table) = need.table.as_deref() else {
         return Ok(out);
@@ -477,6 +495,14 @@ fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(St
                     "{col} is used other than compared for equality with date or time literals"
                 ));
             }
+        }
+        if sides
+            .iter()
+            .any(|s| catalog_column(s, table, col).is_some_and(|c| c.period))
+        {
+            current_end(what, table, col, terms, sides)?;
+            out.push((col.clone(), vec![V::CurrentEnd]));
+            continue;
         }
         for side in sides {
             let c = catalog_column(side, table, col)
@@ -501,13 +527,18 @@ fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(St
     Ok(out)
 }
 
-/// The column `col` of `table` in one side's catalog.
-fn catalog_column<'s>(side: &Side<'s>, table: &str, col: &str) -> Option<&'s Column> {
+/// The table `table` (as canon names it) in one side's catalog.
+fn catalog_table<'s>(side: &Side<'s>, table: &str) -> Option<&'s Table> {
     let (schema, name) = match table.rsplit_once('.') {
         Some((s, n)) => (Some(s), n),
         None => (None, table),
     };
-    side.schema.table_exact(schema, name)?.column(col)
+    side.schema.table_exact(schema, name)
+}
+
+/// The column `col` of `table` in one side's catalog.
+fn catalog_column<'s>(side: &Side<'s>, table: &str, col: &str) -> Option<&'s Column> {
+    catalog_table(side, table)?.column(col)
 }
 
 /// Whether `col` is a `bit` column in the T-SQL catalog and a `boolean`
@@ -569,6 +600,59 @@ fn bit_domain(table: &str, col: &str, terms: [&Term; 2], sides: [&Side; 2]) -> R
         domain.push(V::Null);
     }
     Ok(domain)
+}
+
+/// Whether the witness may put only current rows into the table, so that the
+/// period column `col` holds end of time on each side. SQL Server keeps every
+/// row of a system-versioned table that way (a row that ended is in the
+/// history table), and the converted PostgreSQL column holds the 6-digit
+/// value (ASM-END-OF-TIME). Only when:
+/// - on a T-SQL side the column is the period's end (not its start) and
+///   `datetime2(7)`; on a PostgreSQL side it is an ordinary `timestamp(6)`;
+/// - each statement uses it only in `=` with its own side's end of time, so
+///   the comparison is true of every row on both sides;
+/// - the statement only reads the table: what a write leaves or triggers in
+///   the period columns is not modelled.
+fn current_end(what: What, table: &str, col: &str, terms: [&Term; 2], sides: [&Side; 2]) -> R<()> {
+    if matches!(what, What::Delete | What::Update | What::Insert) {
+        return Err(format!(
+            "{col} is a period column of a table the statement writes"
+        ));
+    }
+    let this = |t: &Term| {
+        t.is("col")
+            && t.kid(0).and_then(Term::atom) == Some(table)
+            && t.kid(1).and_then(Term::atom) == Some(col)
+    };
+    for (term, side) in terms.into_iter().zip(sides) {
+        let c = catalog_column(side, table, col)
+            .ok_or_else(|| format!("{col} is a column of unknown type"))?;
+        let (end, digits, holds) = match side.unit.dialect {
+            Dialect::Tsql => (END_TSQL, 7, c.period_end),
+            Dialect::Postgres => (END_PG, 6, !c.period && !c.generated),
+            _ => return Err(format!("{col} is filled by the database")),
+        };
+        let ty = c.ty;
+        if !holds
+            || c.identity
+            || ty.fam != Fam::Timestamp
+            || ty.scale.is_some()
+            || ty.len != Some(digits)
+        {
+            return Err(format!("{col} may not hold end of time as a period end"));
+        }
+        let at_end = |t: &Term| {
+            typed_cmp(t).is_some_and(|(x, l)| {
+                this(x) && t.kid(0).and_then(Term::atom) == Some("=") && l.text == end
+            })
+        };
+        if term.count(&this) != term.count(&at_end) {
+            return Err(format!(
+                "period column {col} is used other than `=` end of time"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn flag(t: &Term) -> R<bool> {
@@ -1158,6 +1242,13 @@ impl World<'_> {
         let ord = match (x, y) {
             (V::Null, _) | (_, V::Null) => return Ok(T3::U),
             (V::Int(a), V::Int(b)) => a.cmp(b),
+            // True of each side's own end-of-time literal, the only
+            // comparison `current_end` admits.
+            (V::CurrentEnd, V::Temporal(Some(l))) | (V::Temporal(Some(l)), V::CurrentEnd)
+                if o == "=" && (l.text == END_TSQL || l.text == END_PG) =>
+            {
+                return Ok(T3::T)
+            }
             (V::Bit(a), V::Int(b)) | (V::Int(b), V::Bit(a)) if matches!(o, "=" | "<>") => {
                 i64::from(*a).cmp(b)
             }
@@ -1638,7 +1729,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
             }
         }
     }
-    cols.extend(typed_columns(&need, [x, y], sides)?);
+    cols.extend(typed_columns(a.what, &need, [x, y], sides)?);
     // The order of a row's values in `tuple`.
     cols.sort_by(|a, b| a.0.cmp(&b.0));
     let reads_rows = need.table.is_some() && a.what != What::Insert;
@@ -1647,6 +1738,23 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         ..a
     };
     let row_counts: &[usize] = if reads_rows { &[1, 2] } else { &[0] };
+    // Every row holds the same end of time in a period column, so it is left
+    // out of the rule that two rows differ; a unique key on that column alone
+    // would forbid them, and then there is one row.
+    let unique_end = cols.iter().any(|(c, d)| {
+        d.contains(&V::CurrentEnd)
+            && sides.iter().any(|s| {
+                table
+                    .as_deref()
+                    .and_then(|t| catalog_table(s, t))
+                    .is_some_and(|t| t.is_unique(std::slice::from_ref(c)))
+            })
+    });
+    let row_counts = if unique_end {
+        &row_counts[..1]
+    } else {
+        row_counts
+    };
     // Worlds without NULL columns first, so a witness only rests on NULL
     // semantics when it has to.
     let non_null: Vec<(String, Vec<V>)> = cols
@@ -1701,6 +1809,9 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
                 let mut assumptions = Vec::new();
                 if reads_rows || a.what == What::Insert {
                     assumptions.push(witness_data());
+                }
+                if cols.iter().any(|(_, d)| d.contains(&V::CurrentEnd)) {
+                    assumptions.push(super::canon::asm::make(super::canon::asm::END_OF_TIME));
                 }
                 // The world's bit and boolean values are one row of data.
                 if bits {
@@ -1764,9 +1875,9 @@ fn try_world(
     // Two rows differ in every column and hold no NULL in the same column,
     // so no unique key over these columns is violated.
     if nrows == 2
-        && cols
-            .iter()
-            .any(|(c, _)| rows[0][c] == rows[1][c] || rows[0][c] == V::Null)
+        && cols.iter().any(|(c, _)| {
+            (rows[0][c] == rows[1][c] && rows[0][c] != V::CurrentEnd) || rows[0][c] == V::Null
+        })
     {
         return Ok(None);
     }
@@ -1862,6 +1973,21 @@ fn describe(
             },
             shown.join(" and ")
         ));
+        for (c, v) in rows[0].iter() {
+            if *v == V::CurrentEnd {
+                let at = |s: &Side| match s.unit.dialect {
+                    Dialect::Tsql => END_TSQL,
+                    _ => END_PG,
+                };
+                inputs.push(format!(
+                    "each row is a current row, whose {c} is TIMESTAMP '{}' on {} and TIMESTAMP '{}' on {}",
+                    at(sa),
+                    sa.name,
+                    at(sb),
+                    sb.name
+                ));
+            }
+        }
     }
     let when = if inputs.is_empty() {
         String::new()

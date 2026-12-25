@@ -290,6 +290,8 @@ pub struct Column {
     /// A period column of a T-SQL system-versioned table (`GENERATED ALWAYS
     /// AS ROW START|END`).
     pub period: bool,
+    /// The period column that is the end of the period (`ROW END`).
+    pub period_end: bool,
     /// `HIDDEN` (T-SQL): `SELECT *` and `t.*` leave the column out.
     pub hidden: bool,
     /// What a string literal compared with this column converts to.
@@ -1118,6 +1120,10 @@ impl Schema {
                     period: t.versioning.as_ref().is_some_and(|v| {
                         c.name.eq_ignore_ascii_case(&v.start) || c.name.eq_ignore_ascii_case(&v.end)
                     }),
+                    period_end: t
+                        .versioning
+                        .as_ref()
+                        .is_some_and(|v| c.name.eq_ignore_ascii_case(&v.end)),
                     target: Target::of(&c.data_type.base, &c.data_type.args, d),
                     collation: c.collation.clone(),
                 })
@@ -1268,6 +1274,7 @@ mod tests {
             identity: false,
             generated: false,
             period: false,
+            period_end: false,
             hidden: false,
             target: None,
             collation: None,
@@ -1280,6 +1287,7 @@ mod tests {
             identity: _,
             generated: _,
             period: _,
+            period_end: _,
             hidden: _,
             target: _,
             collation: _,
@@ -1301,6 +1309,7 @@ mod tests {
             ("identity", Box::new(|c| c.identity = true)),
             ("generated", Box::new(|c| c.generated = true)),
             ("period", Box::new(|c| c.period = true)),
+            ("period_end", Box::new(|c| c.period_end = true)),
             ("hidden", Box::new(|c| c.hidden = true)),
             ("target", Box::new(|c| c.target = Some(Target::Bit))),
             ("collation", Box::new(|c| c.collation = Some("x".into()))),

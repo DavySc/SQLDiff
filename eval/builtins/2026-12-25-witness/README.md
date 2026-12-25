@@ -54,3 +54,17 @@ compare it with 0 or 1 or test it for NULL. Same servers as above.
   NULL row.
 - Refused: another number. `b = 2` selects no row on SQL Server (the bit is
   compared as int) and is an error in PostgreSQL.
+
+## The period end of a current row (`period`)
+
+`equiv::xwit` puts only current rows into a system-versioned table whose
+period end both statements only compare with `=` to end of time. Same servers
+as above.
+
+- SQL Server: after INSERT, and after UPDATE and DELETE, every row of the table
+  has `vt = '9999-12-31 23:59:59.9999999'`, `=` with that literal selects all
+  of them and `<>` none; the rows that ended are in the history table.
+- PostgreSQL: a `timestamp` or `timestamp(6)` column holds
+  `9999-12-31 23:59:59.999999` and `=` with that literal selects it. The
+  7-digit literal reads as `10000-01-01 00:00:00`, and `timestamp(3)` rounds
+  the 6-digit one up the same way.

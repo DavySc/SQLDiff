@@ -162,7 +162,7 @@ const REDUNDANT: &[&str] = &[
     "crates/sqldiff-equiv/src/equiv/canon.rs::written@.table(Self::base_table(table))",
     "crates/sqldiff-equiv/src/equiv/mod.rs::read@Some((n, _)) => ddl::case_check(dd, &s.with_ddl(&n.text().to_string(), d)),",
     "crates/sqldiff-equiv/src/equiv/mod.rs::trigger_drop@if cat_p.whole().triggers.iter().any(|d| {",
-    "crates/sqldiff-equiv/src/equiv/xwit.rs::catalog_column@side.schema.table_exact(schema, name)?.column(col)",
+    "crates/sqldiff-equiv/src/equiv/xwit.rs::catalog_table@side.schema.table_exact(schema, name)",
     "crates/sqldiff-equiv/src/equiv/xwit.rs::not_null@.table(t)",
     "crates/sqldiff-equiv/src/equiv/xwit.rs::types@.and_then(|t| side.schema.table(t))",
 ];
