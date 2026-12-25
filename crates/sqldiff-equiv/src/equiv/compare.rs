@@ -262,6 +262,99 @@ fn hook(a: &Term, b: &Term) -> Option<Assumption> {
     None
 }
 
+/// A lowered query `(q distinct items from where group having order page
+/// lock)`: its parts that decide which rows come out. `setq` and `values`
+/// queries have another shape and give None.
+fn row_parts(q: &Term) -> Option<[&Term; 6]> {
+    if !q.is("q") || q.kids().len() != 9 {
+        return None;
+    }
+    let k = q.kids();
+    Some([&k[0], &k[2], &k[3], &k[4], &k[5], &k[7]])
+}
+
+/// The two `scalar` terms' queries read the same rows: DISTINCT, FROM,
+/// filter, GROUP BY, HAVING and page are structurally identical (or the
+/// whole queries are).
+fn same_rows(a: &Term, b: &Term) -> bool {
+    let (Some(x), Some(y)) = (a.kid(0), b.kid(0)) else {
+        return false;
+    };
+    x == y || row_parts(x).zip(row_parts(y)).is_some_and(|(x, y)| x == y)
+}
+
+/// Both queries read the same base tables, without a join, subquery or
+/// HAVING: with those tables empty, neither has a row to read, whatever its
+/// filter is.
+fn same_tables(a: &Term, b: &Term) -> bool {
+    let parts = |t: &Term| {
+        let q = t.kid(0)?;
+        let [_, from, _, _, having, _] = row_parts(q)?;
+        let tables = !from.kids().is_empty() && from.kids().iter().all(|f| f.is("t"));
+        (tables && having.atom() == Some("-")).then(|| from.clone())
+    };
+    parts(a).is_some_and(|x| parts(b) == Some(x))
+}
+
+/// The query's select list has an aggregate and it has no GROUP BY: it has a
+/// row even when none qualifies.
+fn ungrouped_aggregate(t: &Term) -> bool {
+    let Some(q) = t.kid(0) else {
+        return true;
+    };
+    let ungrouped = q.kid(4).is_some_and(|g| g.kids().is_empty());
+    ungrouped
+        && q.kid(1)
+            .is_some_and(|i| i.kids().iter().any(super::canon::aggregates))
+}
+
+/// Whether the on-several-rows markers `x` and `y` of the `scalar` terms
+/// `a` and `b` show a difference. Only when both queries read the same rows
+/// ([`same_rows`]):
+/// - "n/a" against another marker says one side cannot get a second row and
+///   the other can. With other filters, that may be nothing but key
+///   detection failing on one spelling of an equivalent filter; with the
+///   same ones, what is left is the catalogs (a key on one side only; a key
+///   the filter merely mentions is marked unknown, `Canon::scalar`).
+/// - "last", "first" and "error" against each other say "if several rows
+///   qualify": with other filters, there may be no database on which both
+///   queries see several.
+///
+/// A side that raises on a second row never sees one when its own query is
+/// limited to one row (`TOP 1`, `LIMIT 1`).
+fn several_rows_certain(a: &Term, b: &Term, x: &str, y: &str) -> bool {
+    let raises = |t: &Term, m: &str| m != "error" || !one_row_page(t);
+    same_rows(a, b) && raises(a, x) && raises(b, y)
+}
+
+/// The query of the `scalar` term has a page of at most one row.
+fn one_row_page(t: &Term) -> bool {
+    let limit = t
+        .kid(0)
+        .and_then(row_parts)
+        .and_then(|p| p[5].kid(1))
+        .filter(|l| l.is("num"))
+        .and_then(|l| l.kid(0))
+        .and_then(Term::atom);
+    matches!(limit, Some("0" | "1"))
+}
+
+/// Whether the on-no-rows markers `x` and `y` show a difference.
+/// - "null", "unchanged" and "error" against each other: some database must
+///   leave both queries without a row. The same rows give one; so do empty
+///   tables when both read the same base tables, unless a query has a row
+///   there anyway (an aggregate without GROUP BY).
+/// - "n/a" (such an aggregate) against "unchanged" or "error", over the same
+///   rows or tables: that side assigns or returns its aggregate where the
+///   other keeps the old value or fails. Against "null" it is not certain:
+///   MIN, MAX and SUM over no rows are NULL too.
+fn no_rows_certain(a: &Term, b: &Term, x: &str, y: &str) -> bool {
+    let plain = |t: &Term, m: &str| m == "n/a" || !ungrouped_aggregate(t);
+    let rows = same_rows(a, b) || (same_tables(a, b) && plain(a, x) && plain(b, y));
+    let null_against_aggregate = matches!((x, y), ("n/a", "null") | ("null", "n/a"));
+    rows && !null_against_aggregate
+}
+
 /// Plain-language explanation of a mismatch that is a real behavioural
 /// difference, from the side names' point of view.
 pub fn explain(
@@ -338,6 +431,11 @@ pub fn explain(
             explain_conv(pa, pb, side_a, side_b).or_else(|| explain_conv(pb, pa, side_b, side_a))
         }
         ("scalar", 1) if x?.ends_with('?') || y?.ends_with('?') => None,
+        ("scalar", 1)
+            if !several_rows_certain(m.parent_a.as_ref()?, m.parent_b.as_ref()?, x?, y?) =>
+        {
+            None
+        }
         ("scalar", 1) => {
             let (x, y) = (x?.trim_end_matches('?'), y?.trim_end_matches('?'));
             let desc = |s: &str| match s {
@@ -369,6 +467,9 @@ pub fn explain(
                     )
                 },
             ))
+        }
+        ("scalar", 2) if !no_rows_certain(m.parent_a.as_ref()?, m.parent_b.as_ref()?, x?, y?) => {
+            None
         }
         ("scalar", 2) => {
             let desc = |s: &str| match s {
@@ -478,7 +579,7 @@ pub fn describe_unknown(m: &Mismatch, side_a: &str, side_b: &str) -> Option<Stri
             if y.starts_with("nf") { "first" } else { "last" },
         )),
         ("scalar", 1) => Some(format!(
-            "whether the query can return several rows is unknown (no catalog facts for its table); then {side_a} {} and {side_b} {}",
+            "whether the query can return several rows is unknown (no catalog facts for its table, or a key that the filter does not fix by plain equalities); then {side_a} {} and {side_b} {}",
             many(x),
             many(y)
         )),
