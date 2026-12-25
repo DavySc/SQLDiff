@@ -15,9 +15,10 @@
 //! differently is an explicit part of the term. The evaluator only models
 //! terms whose meaning is the same in every dialect for the values it uses
 //! (integers, NULL, short ASCII strings without blanks, opaque values that
-//! are only copied, and date or time values that a column is only compared
-//! with for equality, `typed_columns`), and gives up on anything else, so the search never
-//! claims more than it can show. Values are chosen within the parameter and
+//! are only copied, date or time values that a column is only compared
+//! with for equality, `typed_columns`, and the 0 and 1 of a T-SQL bit
+//! column that is a PostgreSQL boolean, `bit_domain`), and gives up on
+//! anything else, so the search never claims more than it can show. Values are chosen within the parameter and
 //! catalog types; what it cannot know without a catalog (column types,
 //! constraints, triggers) is stated as an assumption.
 
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqldiff_syntax::Dialect;
 
 use super::lower::Unit;
-use super::schema::{Fam, Schema, Ty};
+use super::schema::{Column, Fam, Schema, Ty};
 use super::term::{self, Term};
 use crate::model::Assumption;
 
@@ -64,6 +65,9 @@ enum V {
     /// literal it is compared with, or None for a value different from all
     /// of them.
     Temporal(Option<Literal>),
+    /// A T-SQL bit column's 0 or 1, which is the PostgreSQL boolean column's
+    /// false or true (`bit_domain`); only compared with 0 or 1.
+    Bit(bool),
 }
 
 /// A date or time literal as canon writes it, `(tval kind text)`: kind
@@ -136,6 +140,8 @@ impl V {
             V::Tok(k) => format!("<value {k}>"),
             V::Temporal(Some(l)) => l.show(),
             V::Temporal(None) => "another value".into(),
+            V::Bit(false) => "0 (false)".into(),
+            V::Bit(true) => "1 (true)".into(),
         }
     }
 }
@@ -472,15 +478,8 @@ fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(St
                 ));
             }
         }
-        let (schema, name) = match table.rsplit_once('.') {
-            Some((s, n)) => (Some(s), n),
-            None => (None, table),
-        };
         for side in sides {
-            let c = side
-                .schema
-                .table_exact(schema, name)
-                .and_then(|t| t.column(col))
+            let c = catalog_column(side, table, col)
                 .ok_or_else(|| format!("{col} is a column of unknown type"))?;
             if c.generated || c.period {
                 return Err(format!("{col} is filled by the database"));
@@ -500,6 +499,76 @@ fn typed_columns(need: &Need, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<(St
         out.push((col.clone(), domain));
     }
     Ok(out)
+}
+
+/// The column `col` of `table` in one side's catalog.
+fn catalog_column<'s>(side: &Side<'s>, table: &str, col: &str) -> Option<&'s Column> {
+    let (schema, name) = match table.rsplit_once('.') {
+        Some((s, n)) => (Some(s), n),
+        None => (None, table),
+    };
+    side.schema.table_exact(schema, name)?.column(col)
+}
+
+/// Whether `col` is a `bit` column in the T-SQL catalog and a `boolean`
+/// column in the PostgreSQL one.
+fn bit_boolean(sides: [&Side; 2], table: &str, col: &str) -> bool {
+    let is = |d: Dialect, fam: Fam, len: Option<u32>| {
+        sides.iter().any(|s| {
+            s.unit.dialect == d
+                && catalog_column(s, table, col).is_some_and(|c| c.ty.fam == fam && c.ty.len == len)
+        })
+    };
+    is(Dialect::Tsql, Fam::Int, Some(1)) && is(Dialect::Postgres, Fam::Bool, None)
+}
+
+/// `this = 0`, `this <> 1` and the like (either order), or a null test of
+/// `this`: the uses under which a bit and a boolean column select the same
+/// rows.
+fn bit_test(t: &Term, this: &dyn Fn(&Term) -> bool) -> bool {
+    let bit = |x: &Term| x.is("num") && matches!(x.kid(0).and_then(Term::atom), Some("0" | "1"));
+    match (t.head(), t.kids()) {
+        ("cmp", [o, x, y]) => {
+            matches!(o.atom(), Some("=" | "<>")) && (this(x) && bit(y) || bit(x) && this(y))
+        }
+        ("isnull", [x, _]) => this(x),
+        _ => false,
+    }
+}
+
+/// The values of a `bit_boolean` column that the statements compare: 0
+/// (false), 1 (true), and NULL where neither catalog forbids it. Only when
+/// every use of the column in both statements is a `bit_test`: SQL Server
+/// compares a bit with another number as int (and reads any non-zero number
+/// as 1 where it converts to bit), and PostgreSQL has no `boolean = integer`,
+/// so canon's numbers stand for the same test on both sides only for 0 and 1.
+/// The column is one neither database fills.
+fn bit_domain(table: &str, col: &str, terms: [&Term; 2], sides: [&Side; 2]) -> R<Vec<V>> {
+    let this = |t: &Term| {
+        t.is("col")
+            && t.kid(0).and_then(Term::atom) == Some(table)
+            && t.kid(1).and_then(Term::atom) == Some(col)
+    };
+    for t in terms {
+        let assigned = t.any(&|x| x.is("kv") && x.kid(0).and_then(Term::atom) == Some(col));
+        if assigned || t.count(&this) != t.count(&|x| bit_test(x, &this)) {
+            return Err(format!(
+                "bit column {col} is used other than compared with 0 or 1"
+            ));
+        }
+    }
+    for side in sides {
+        let c = catalog_column(side, table, col)
+            .ok_or_else(|| format!("{col} is a column of unknown type"))?;
+        if c.generated || c.identity || c.period {
+            return Err(format!("{col} is filled by the database"));
+        }
+    }
+    let mut domain = vec![V::Bit(false), V::Bit(true)];
+    if !not_null(sides, col, Some(table)) {
+        domain.push(V::Null);
+    }
+    Ok(domain)
 }
 
 fn flag(t: &Term) -> R<bool> {
@@ -1089,6 +1158,9 @@ impl World<'_> {
         let ord = match (x, y) {
             (V::Null, _) | (_, V::Null) => return Ok(T3::U),
             (V::Int(a), V::Int(b)) => a.cmp(b),
+            (V::Bit(a), V::Int(b)) | (V::Int(b), V::Bit(a)) if matches!(o, "=" | "<>") => {
+                i64::from(*a).cmp(b)
+            }
             // At least one side is a literal, so "another value" (None) is
             // different from it.
             (V::Temporal(a), V::Temporal(b)) if a.is_some() || b.is_some() => {
@@ -1542,6 +1614,7 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
     let table = need.table.clone();
     let mut params: Vec<(usize, Vec<V>)> = Vec::new();
     let mut cols: Vec<(String, Vec<V>)> = Vec::new();
+    let mut bits = false;
     for (s, k) in &need.kinds {
         let tys = types(sides, s, table.as_deref())?;
         if let [Some(p), Some(q)] = tys {
@@ -1551,6 +1624,14 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
         }
         match s {
             Slot::Param(i) => params.push((*i, domain(&need, s, *k, &tys, false)?)),
+            Slot::Col(c)
+                if *k == Kind::Num
+                    && table.as_deref().is_some_and(|t| bit_boolean(sides, t, c)) =>
+            {
+                let table = table.as_deref().unwrap_or_default();
+                cols.push((c.clone(), bit_domain(table, c, [x, y], sides)?));
+                bits = true;
+            }
             Slot::Col(c) => {
                 let nullable = !not_null(sides, c, table.as_deref());
                 cols.push((c.clone(), domain(&need, s, *k, &tys, nullable)?));
@@ -1620,6 +1701,10 @@ pub fn search(x: &Term, y: &Term, sa: &Side, sb: &Side, others: [&[&Term]; 2]) -
                 let mut assumptions = Vec::new();
                 if reads_rows || a.what == What::Insert {
                     assumptions.push(witness_data());
+                }
+                // The world's bit and boolean values are one row of data.
+                if bits {
+                    assumptions.push(super::canon::asm::make(super::table::asm::BIT_BOOLEAN));
                 }
                 return Ok(Found {
                     witness: f,

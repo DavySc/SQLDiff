@@ -609,6 +609,10 @@ dialects. It only evaluates what means the same everywhere for the values it
 uses: integers within the parameter and catalog types (no decimals), NULL,
 short ASCII words (no blanks, so case-insensitive and blank-padded
 comparisons agree with the others), and opaque values that are only copied.
+A column that is `bit` in the T-SQL catalog and `boolean` in the PostgreSQL
+one, and that both statements only compare with 0 or 1 (`=`, `<>`) or test
+for NULL, takes 0 / false, 1 / true and, when nullable, NULL; its witness
+carries `ASM-BIT-BOOLEAN-COLUMN`. Any other use of it gives up.
 Results it compares: the rows a DELETE or UPDATE leaves, the row an INSERT
 adds, the rows a query returns (TOP / LIMIT only with fewer qualifying rows),
 a returned value (a function's looked-up value, single row or none), and
