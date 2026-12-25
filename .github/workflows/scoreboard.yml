@@ -2,8 +2,10 @@ name: scoreboard
 
 # Goal numbers per commit (eval/scoreboard/README.md): units and files clean for
 # the 14 benchmark conversions, blockers by engine rule id, wall time and the
-# cross-dialect drift detection rate. Fails on a false equal, on a witness for
-# a meaning-preserving edit and on a drop in clean units against
+# cross-dialect drift detection rate (mutants of pairs not already different,
+# diffed with the tree's table definitions). Fails on a false equal, on a
+# witness for a meaning-preserving edit, and on a drop in clean units or
+# detected mutants, or a detected rate under its floor, against
 # eval/scoreboard/baseline.json.
 
 on:

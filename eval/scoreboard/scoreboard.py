@@ -18,9 +18,10 @@ status is converted or under assumptions. Reasons are the engine's own rule id
 (`rules[0]`) of every unit that is not clean, never a regex over text.
 
 Exit status 1 when a mutant of a cross-dialect pair came back equal (a false
-equal), when a meaning-preserving edit got a witness, or when clean units of
-a run fall below the baseline (baseline.json) without a note there; lowering
-the baseline is the PR note and must say why.
+equal), when a meaning-preserving edit got a witness, when clean units of a
+run or detected cross-dialect mutants fall below the baseline (baseline.json),
+or when the detected rate is under its floor there; lowering the baseline is
+the PR note and must say why.
 """
 import argparse, collections, concurrent.futures, glob, json, os, shutil, subprocess, sys, time
 
@@ -115,13 +116,22 @@ def summarise(rep):
 
 
 def xw_rate(j):
-    tot = dif = et = ed = 0
+    """The behaviour-changing mutants. A mutant is `detected` when it is
+    reported different and its unmutated pair was not; a mutant of a pair that
+    already differs says nothing about the edit and is counted apart.
+    `different` and `rate` are over all of them (the numbers before W6)."""
+    tot = dif = et = ed = old = old_dif = 0
     for k, v in j["by_op"].items():
         if k.startswith("change:"):
             t = sum(v.values()); tot += t; dif += v.get("different", 0)
             if "equal_under_assumptions" in k:
                 et += t; ed += v.get("different", 0)
+            if k.endswith("(unmutated different)"):
+                old += t; old_dif += v.get("different", 0)
+    det, of = dif - old_dif, tot - old
     return dict(mutants=tot, different=dif, rate=round(100 * dif / tot, 1) if tot else None,
+                detected=det, detectable=of, detected_rate=round(100 * det / of, 1) if of else None,
+                already_different=old, already_different_reported=old_dif,
                 equal_pair_mutants=et, equal_pair_different=ed, false_equal=j["false_equal"],
                 false_witness=j["same_meaning_different"])
 
@@ -168,9 +178,15 @@ def run(a):
     json.dump(doc, open(os.path.join(a.out, "scoreboard.json"), "w"), indent=1, sort_keys=True)
     json.dump(dict(note="Copy to eval/scoreboard/baseline.json and say in the PR why a number fell or rose.",
                    clean_units={k: v["clean"] for k, v in res.items()},
-                   cross_dialect_different={t: x["different"] for t, x in xw.items()}),
+                   cross_dialect_detected={t: x["detected"] for t, x in xw.items()}),
               open(os.path.join(a.out, "baseline.candidate.json"), "w"), indent=1, sort_keys=True)
     md = table(doc)
+    if os.path.exists(a.baseline or ""):
+        floor = json.load(open(a.baseline)).get("cross_dialect_min_rate")
+        if floor:
+            c = json.load(open(os.path.join(a.out, "baseline.candidate.json")))
+            c["cross_dialect_min_rate"] = floor
+            json.dump(c, open(os.path.join(a.out, "baseline.candidate.json"), "w"), indent=1, sort_keys=True)
     problems = gate(doc, a.baseline)
     if problems:
         md += "\n### Gate failures\n\n" + "\n".join("- " + p for p in problems) + "\n"
@@ -194,10 +210,14 @@ def gate(doc, baseline):
                 bad.append(f"{k}: run missing")
             elif cur < v:
                 bad.append(f"{k}: clean units fell from {v} to {cur}; lower eval/scoreboard/baseline.json with a note saying why")
-        for t, v in b.get("cross_dialect_different", {}).items():
-            cur = doc["cross_dialect"][t]["different"]
+        for t, v in b.get("cross_dialect_detected", {}).items():
+            cur = doc["cross_dialect"][t]["detected"]
             if cur < v:
-                bad.append(f"cross-dialect {t}: different mutants fell from {v} to {cur}")
+                bad.append(f"cross-dialect {t}: detected mutants fell from {v} to {cur}")
+        for t, v in b.get("cross_dialect_min_rate", {}).items():
+            x = doc["cross_dialect"][t]
+            if not x["detectable"] or 100 * x["detected"] < v * x["detectable"]:
+                bad.append(f"cross-dialect {t}: detected rate {x['detected_rate']}% is under the floor of {v}%")
     return bad
 
 
@@ -208,10 +228,12 @@ def table(d):
         L.append(f"| {t} | **{v['clean_pct']}%** ({v['clean']:,} / {v['counted']:,}; {v['impossible']:,} impossible left out) "
                  f"| {v['files_clean']:,} / {v['files']:,} | {v['wall_s']} |")
     L += ["", "### Cross-dialect drift (WWI OLTP, behaviour-changing WHERE mutants)", "",
-          "| Target | Different | Of equal pairs | False equal | False witness |", "|---|---|---|---|---|"]
+          "| Target | Detected (pair not different before) | Of equal pairs | Already different before (reported) | All mutants different | False equal | False witness |",
+          "|---|---|---|---|---|---|---|"]
     for t, x in d["cross_dialect"].items():
-        L.append(f"| {t} | **{x['rate']}%** ({x['different']} / {x['mutants']}) | {x['equal_pair_different']} / "
-                 f"{x['equal_pair_mutants']} | {len(x['false_equal'])} | {len(x['false_witness'])} |")
+        L.append(f"| {t} | **{x['detected_rate']}%** ({x['detected']} / {x['detectable']}) | {x['equal_pair_different']} / "
+                 f"{x['equal_pair_mutants']} | {x['already_different']} ({x['already_different_reported']}) | "
+                 f"{x['rate']}% ({x['different']} / {x['mutants']}) | {len(x['false_equal'])} | {len(x['false_witness'])} |")
     L += ["", "### Runs", "", "| Run | Units clean | Files clean | Converted | Assumptions | Not proven | Differs | Not converted | Decision | Wall (s) |",
           "|---|---|---|---|---|---|---|---|---|---|"]
     for k, r in d["runs"].items():

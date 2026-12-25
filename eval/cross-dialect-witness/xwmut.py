@@ -8,9 +8,15 @@
 #
 # Usage: xwmut.py SRC_ROOT CONV_DIR DIALECT_B SQLDIFF_BIN [PER_FILE [DETAIL_JSON]]
 #
+# Every diff gets the tree's table definitions as catalogs, as a user with the
+# tree would pass them: each file of the conversion report whose path matches
+# the regex in XWMUT_CATALOG (default "/Tables/"), the source file for side A
+# and the converted file for side B. XWMUT_CATALOG= (empty) passes none.
+# The selection belongs to this harness; the engine knows nothing of it.
+#
 # DETAIL_JSON, when given, gets one record per mutant (file, edit, verdict
 # before and after, rule ids of the findings), for ranking what is missed.
-import sys, os, re, json, subprocess, tempfile, collections
+import sys, os, re, json, subprocess, tempfile, collections, concurrent.futures
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mutation"))
 import sqltok  # noqa: E402
@@ -101,8 +107,18 @@ def mutants(text, dialect):
                 yield "change", "drop-where", text[:w.start] + text[last.end:]
 
 
+CATALOG = os.environ.get("XWMUT_CATALOG", "/Tables/")
+catalogs = []
+for p in sorted(f["path"] for f in rep):
+    if CATALOG and re.search(CATALOG, p):
+        for flag, root in (("--catalog-a", src), ("--catalog-b", conv)):
+            path = os.path.join(root, p)
+            if os.path.isfile(path):
+                catalogs += [flag, path]
+
+
 def diff(a, b):
-    r = subprocess.run([S, "diff", a, b, "--dialect-a", "tsql", "--dialect-b", db, "-f", "json"],
+    r = subprocess.run([S, "diff", a, b, "--dialect-a", "tsql", "--dialect-b", db, "-f", "json", *catalogs],
                        capture_output=True, text=True)
     try:
         return json.loads(r.stdout)
@@ -114,39 +130,50 @@ tmp = tempfile.mkdtemp()
 res = collections.Counter()
 bad_equal, bad_witness, witnessed = [], [], collections.Counter()
 n = 0
-for f in rep:
+
+
+def one_file(k, f):
+    """The unmutated verdict of a routine and, per mutant, its verdict."""
     p = f["path"]
-    if not re.search(r"/(Stored Procedures|Functions)/", p):
-        continue
     a, b = os.path.join(src, p), os.path.join(conv, p)
     base = diff(a, b)
     if base is None:
-        continue
+        return []
     bv = base["verdict"]
     text = open(b).read()
     per = collections.Counter()
+    out = []
     for group, name, new in mutants(text, db):
         if new == text or per[name] >= PER_FILE:
             continue
         per[name] += 1
-        mp = os.path.join(tmp, "m.sql")
+        mp = os.path.join(tmp, f"m{k}.sql")
         open(mp, "w").write(new)
-        j = diff(a, mp)
-        if j is None:
-            res[(group, name, bv, "error")] += 1
-            continue
-        v = j["verdict"]
-        res[(group, name, bv, v)] += 1
-        detail.append(dict(path=p, group=group, edit=name, nth=per[name], unmutated=bv, verdict=v,
-                           rules=sorted({x["rule"] for x in j["findings"]})))
-        wit = [x for x in j["findings"] if x["rule"] == "equiv.witness"]
-        if wit:
-            witnessed[(group, name)] += 1
-        if group == "change" and v.startswith("equal"):
-            bad_equal.append((p, name))
-        if group == "same" and (wit or (v == "different" and bv != "different")):
-            bad_witness.append((p, name, v, wit[0]["witness"][:300] if wit else ""))
-        n += 1
+        out.append((p, bv, group, name, per[name], diff(a, mp)))
+    return out
+
+
+routines = [f for f in rep if re.search(r"/(Stored Procedures|Functions)/", f["path"])]
+# Files in parallel, results read in report order: the output does not depend
+# on which diff ends first.
+with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as ex:
+    rows = [r for out in ex.map(one_file, range(len(routines)), routines) for r in out]
+for p, bv, group, name, nth, j in rows:
+    if j is None:
+        res[(group, name, bv, "error")] += 1
+        continue
+    v = j["verdict"]
+    res[(group, name, bv, v)] += 1
+    detail.append(dict(path=p, group=group, edit=name, nth=nth, unmutated=bv, verdict=v,
+                       rules=sorted({x["rule"] for x in j["findings"]})))
+    wit = [x for x in j["findings"] if x["rule"] == "equiv.witness"]
+    if wit:
+        witnessed[(group, name)] += 1
+    if group == "change" and v.startswith("equal"):
+        bad_equal.append((p, name))
+    if group == "same" and (wit or (v == "different" and bv != "different")):
+        bad_witness.append((p, name, v, wit[0]["witness"][:300] if wit else ""))
+    n += 1
 
 summary = collections.defaultdict(collections.Counter)
 for (g, name, bv, v), c in res.items():
