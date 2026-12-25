@@ -692,8 +692,19 @@ impl<'a> Binder<'a> {
             } else {
                 return i;
             }
-            // T-SQL table hints may come before the alias: `t WITH (HOLDLOCK) AS x`.
+            // T-SQL writes the temporal clause between the table and its
+            // alias: `t FOR SYSTEM_TIME AS OF @at AS x`. Only its words are
+            // consumed; the generic pass still binds the points in time.
             let mut k = i;
+            if self.d == Dialect::Tsql {
+                if let Some((words, after)) = temporal_clause(t, k) {
+                    for w in words {
+                        an.consumed[w] = true;
+                    }
+                    k = after;
+                }
+            }
+            // T-SQL table hints may come before the alias: `t WITH (HOLDLOCK) AS x`.
             if t.get(k).is_some_and(|y| y.is_kw("WITH"))
                 && t.get(k + 1).is_some_and(|y| y.is(SyntaxKind::L_PAREN))
             {
@@ -3058,6 +3069,54 @@ impl<'a> Binder<'a> {
 
 /// A parenthesis that holds a join (`(a JOIN b ON ...)`, possibly nested)
 /// rather than a query, a call or an expression.
+/// The T-SQL temporal clause at `i`, if there is one: `FOR SYSTEM_TIME` with
+/// `AS OF x`, `FROM x TO y`, `BETWEEN x AND y`, `CONTAINED IN (x, y)` or
+/// `ALL`. Returns the positions of the clause's own words and the index after
+/// the clause. The `AS` of `AS OF` does not introduce an alias.
+fn temporal_clause(t: &[Tok], i: usize) -> Option<(Vec<usize>, usize)> {
+    let kw = |k: usize, w: &str| t.get(k).is_some_and(|y| y.is_kw(w));
+    // A point in time: a variable or literal, a name or a call, or `(…)`.
+    let point = |k: usize| -> Option<usize> {
+        let y = t.get(k)?;
+        let call = if y.is_name() {
+            tokens::qualified(t, k).1
+        } else {
+            k
+        };
+        if t.get(call).is_some_and(|z| z.is(SyntaxKind::L_PAREN)) {
+            Some((close_paren(t, call) + 1).min(t.len()))
+        } else {
+            Some(call.max(k + 1))
+        }
+    };
+    if !(kw(i, "FOR") && kw(i + 1, "SYSTEM_TIME")) {
+        return None;
+    }
+    let mut words = vec![i, i + 1, i + 2];
+    let k = i + 2;
+    let end = if kw(k, "ALL") {
+        k + 1
+    } else if (kw(k, "AS") && kw(k + 1, "OF")) || (kw(k, "CONTAINED") && kw(k + 1, "IN")) {
+        words.push(k + 1);
+        point(k + 2)?
+    } else {
+        let joiner = if kw(k, "FROM") {
+            "TO"
+        } else if kw(k, "BETWEEN") {
+            "AND"
+        } else {
+            return None;
+        };
+        let mid = point(k + 1)?;
+        if !kw(mid, joiner) {
+            return None;
+        }
+        words.push(mid);
+        point(mid + 1)?
+    };
+    Some((words, end))
+}
+
 fn is_join_paren(t: &[Tok], open: usize) -> bool {
     if !t.get(open).is_some_and(|x| x.is(SyntaxKind::L_PAREN)) {
         return false;
