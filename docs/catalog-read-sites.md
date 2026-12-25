@@ -125,6 +125,7 @@ Counts of each kind of door in the non-test sources, comments left out. A change
 | `sqldiff-equiv/src/equiv/mod.rs` | check | 10 |
 | `sqldiff-equiv/src/equiv/schema.rs` | check | 1 |
 | `sqldiff-equiv/src/equiv/trigger.rs` | check | 2 |
+| `sqldiff-equiv/src/equiv/xwit.rs` | check | 1 |
 
 ### options catalogs
 

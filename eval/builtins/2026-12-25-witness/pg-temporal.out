@@ -1,0 +1,30 @@
+CREATE TABLE
+CREATE TABLE
+CREATE FUNCTION
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+UPDATE 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+UPDATE 1
+INSERT 0 1
+UPDATE 1
+INSERT 0 1
+INSERT 0 1
+UPDATE 1
+INSERT 0 1
+INSERT 0 1
+timestamp(6) stored literal|9999-12-31 23:59:59.999999|T|F
+date stored literal|2020-02-29|T|F
+time(6) stored literal|23:59:59.999999|T|F
+timestamp(6) stored other|2020-01-01 00:00:00|F|T
+date stored other|2020-03-01|F|T
+time(6) stored other|00:00:00|F|T
+timestamp(6) stored NULL|NULL|U|U
+timestamp(3) stored .01|2020-01-01 10:00:00.01|T|F
+timestamp(0) stored minute|2020-01-01 10:01:00|T|F
+timestamp(0) given .4|2020-01-01 10:00:00|F|-
+timestamp(3) given .999999|2020-01-01 10:00:01|F|-

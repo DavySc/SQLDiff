@@ -1,0 +1,14 @@
+case_|stored|eq|ne
+-----|------|--|--
+datetime2(7) stored literal|9999-12-31 23:59:59.9999990|T|F
+date stored literal|2020-02-29|T|F
+time(7) stored literal|23:59:59.9999990|T|F
+datetime2(7) stored other|2020-01-01 00:00:00.0000000|F|T
+date stored other|2020-03-01|F|T
+time(7) stored other|00:00:00.0000000|F|T
+datetime2(7) stored NULL|NULL|U|U
+datetime stored .01|2020-01-01 10:00:00.010|T|T
+smalldatetime stored minute|2020-01-01 10:01:00.000|T|F
+datetime given .999999|2020-01-01 10:00:01.000|F|-
+smalldatetime given :29|2020-01-01 10:00:00.000|F|-
+datetime2(0) given .4|2020-01-01 10:00:00|F|-

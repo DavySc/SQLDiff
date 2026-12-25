@@ -839,3 +839,227 @@ fn update_from_a_json_document_gives_up() {
         P,
     );
 }
+
+// ---- date and time literals ---------------------------------------------
+
+const EV_TSQL: &str = "CREATE TABLE ev (id integer PRIMARY KEY, validto datetime2(7), day date, flag integer, qty integer);";
+const EV_PG: &str = "CREATE TABLE ev (id integer PRIMARY KEY, validto timestamp(6), day date, flag integer, qty integer);";
+const END: &str = "'9999-12-31 23:59:59.999999'";
+
+fn run_ev(a: &str, b: &str, ddl_a: &str, ddl_b: &str) -> Report {
+    diff(
+        &Artifact::new("a.sql", T, a),
+        &Artifact::new("b.sql", P, b),
+        &Options {
+            catalog_a: vec![Artifact::new("catalog.sql", T, ddl_a)],
+            catalog_b: vec![Artifact::new("catalog.sql", P, ddl_b)],
+            ..Options::default()
+        },
+    )
+}
+
+fn ev_different(a: &str, b: &str) -> String {
+    let r = run_ev(a, b, EV_TSQL, EV_PG);
+    assert_eq!(r.verdict(), Verdict::Different, "{:#?}", r.findings);
+    let f = witness(&r).unwrap_or_else(|| panic!("no witness: {:#?}", r.findings));
+    assert!(ids(f).contains(&"ASM-WITNESS-DATA"));
+    f.witness.clone()
+}
+
+fn ev_no_witness(a: &str, b: &str, ddl_a: &str, ddl_b: &str) {
+    let r = run_ev(a, b, ddl_a, ddl_b);
+    assert!(witness(&r).is_none(), "{:#?}", r.findings);
+}
+
+fn ev_update(cond: &str) -> (String, String) {
+    (
+        ts(&format!("UPDATE ev SET flag = 1 WHERE {cond};")),
+        pg(&format!("UPDATE ev SET flag = 1 WHERE {cond};")),
+    )
+}
+
+#[test]
+fn a_date_or_time_literal_is_an_abstract_value() {
+    let (a, _) = ev_update(&format!("validto = {END} AND qty = 1"));
+    let (_, b) = ev_update(&format!("validto <> {END} AND qty = 1"));
+    let w = ev_different(&a, &b);
+    assert!(
+        w.contains("validto = TIMESTAMP '9999-12-31 23:59:59.999999'")
+            || w.contains("validto = another value"),
+        "{w}"
+    );
+    // AND to OR next to the comparison, either operand order, two literals.
+    let (a, _) = ev_update(&format!("{END} = validto AND qty = 1"));
+    let (_, b) = ev_update(&format!("{END} = validto OR qty = 1"));
+    ev_different(&a, &b);
+    let (a, _) = ev_update("day = '2020-01-01' OR day = '2020-02-29'");
+    let (_, b) = ev_update("day = '2020-01-01' AND day <> '2020-02-29'");
+    let w = ev_different(&a, &b);
+    assert!(w.contains("day = DATE '2020-02-29'"), "{w}");
+}
+
+#[test]
+fn a_literal_in_the_filter_of_an_assignment_or_a_query() {
+    let head_ts = "CREATE PROCEDURE dbo.p @Id int, @Flag int OUTPUT, @Qty int OUTPUT AS BEGIN";
+    let head_pg = "CREATE PROCEDURE p(p_id integer, INOUT p_flag integer, INOUT p_qty integer) LANGUAGE plpgsql AS $$ BEGIN";
+    // One variable.
+    let w = ev_different(
+        &format!("{head_ts} SET @Flag = (SELECT flag FROM ev WHERE id = @Id AND validto = {END}); END"),
+        &format!("{head_pg} p_flag := (SELECT flag FROM ev WHERE id = p_id AND validto <> {END}); END; $$;"),
+    );
+    assert!(w.contains("returns") || w.contains("sets"), "{w}");
+    // Several variables from one row.
+    let w = ev_different(
+        &format!("{head_ts} SELECT @Flag = flag, @Qty = qty FROM ev WHERE validto = {END}; END"),
+        &format!(
+            "{head_pg} DECLARE sqldiff_r record; BEGIN
+             FOR sqldiff_r IN SELECT flag AS c1, qty AS c2 FROM ev WHERE validto <> {END} LOOP
+               p_flag := sqldiff_r.c1; p_qty := sqldiff_r.c2;
+             END LOOP; END; END; $$;"
+        ),
+    );
+    assert!(w.contains("sets"), "{w}");
+    // Rows returned.
+    let w = ev_different(
+        &format!("CREATE FUNCTION dbo.p() RETURNS TABLE AS RETURN (SELECT flag FROM ev WHERE validto = {END});"),
+        &format!("CREATE FUNCTION p() RETURNS TABLE (flag integer) LANGUAGE sql AS $$ SELECT flag FROM ev WHERE validto <> {END} $$;"),
+    );
+    assert!(w.contains("returns"), "{w}");
+}
+
+#[test]
+fn rewrites_around_a_literal_have_no_witness() {
+    let (a, _) = ev_update(&format!("validto = {END} AND qty = 1"));
+    for cond in [
+        format!("{END} = validto AND qty = 1"),
+        format!("qty = 1 AND (validto = {END})"),
+        format!("NOT (validto <> {END}) AND qty = 1"),
+    ] {
+        let (_, b) = ev_update(&cond);
+        ev_no_witness(&a, &b, EV_TSQL, EV_PG);
+    }
+}
+
+/// Each pair deletes its guard's ground: none may get a witness.
+#[test]
+fn a_date_or_time_literal_gives_up() {
+    let (a, _) = ev_update(&format!("validto = {END}"));
+    let (_, b) = ev_update(&format!("validto <> {END}"));
+    // The column is also selected, set, ordered by or tested for NULL.
+    ev_no_witness(
+        &format!("CREATE FUNCTION dbo.p() RETURNS TABLE AS RETURN (SELECT validto FROM ev WHERE validto = {END});"),
+        &format!("CREATE FUNCTION p() RETURNS TABLE (validto timestamp) LANGUAGE sql AS $$ SELECT validto FROM ev WHERE validto <> {END} $$;"),
+        EV_TSQL,
+        EV_PG,
+    );
+    ev_no_witness(
+        &a.replace("flag = 1", "validto = NULL"),
+        &b.replace("flag = 1", "validto = NULL"),
+        EV_TSQL,
+        EV_PG,
+    );
+    let (x, _) = ev_update(&format!("validto = {END} AND validto IS NOT NULL"));
+    let (_, y) = ev_update(&format!("validto <> {END} AND validto IS NOT NULL"));
+    ev_no_witness(&x, &y, EV_TSQL, EV_PG);
+    // Compared with a column too, or ordered.
+    let (x, _) = ev_update(&format!("validto = {END} OR validto = day"));
+    let (_, y) = ev_update(&format!("validto <> {END} OR validto = day"));
+    ev_no_witness(&x, &y, EV_TSQL, EV_PG);
+    let (x, _) = ev_update(&format!("validto = {END}"));
+    let (_, y) = ev_update(&format!("validto >= {END}"));
+    ev_no_witness(&x, &y, EV_TSQL, EV_PG);
+    // Compared with a parameter too.
+    ev_no_witness(
+        &format!("CREATE PROCEDURE dbo.p @At datetime2(6) AS BEGIN UPDATE ev SET flag = 1 WHERE validto = {END} OR validto = @At; END"),
+        &format!("CREATE PROCEDURE p(p_at timestamp) LANGUAGE plpgsql AS $$ BEGIN UPDATE ev SET flag = 1 WHERE validto <> {END} OR validto = p_at; END; $$;"),
+        EV_TSQL,
+        EV_PG,
+    );
+    // A column that cannot hold the value: on either side.
+    for (ta, pb) in [
+        ("datetime", "timestamp(6)"),
+        ("smalldatetime", "timestamp(6)"),
+        ("datetime2(3)", "timestamp(6)"),
+        ("datetime2(7)", "timestamp(0)"),
+        ("datetime2(7)", "timestamptz"),
+        ("datetime2(7)", "date"),
+    ] {
+        ev_no_witness(
+            &a,
+            &b,
+            &EV_TSQL.replace("datetime2(7)", ta),
+            &EV_PG.replace("timestamp(6)", pb),
+        );
+    }
+    // A column neither catalog types, one side only, and a computed column.
+    ev_no_witness(&a, &b, "CREATE TABLE ev (id integer, flag integer);", EV_PG);
+    ev_no_witness(
+        &a,
+        &b,
+        EV_TSQL,
+        "CREATE TABLE ev (id integer, flag integer);",
+    );
+    ev_no_witness(
+        &a,
+        &b,
+        EV_TSQL,
+        &EV_PG.replace(
+            "validto timestamp(6)",
+            "validto timestamp(6) GENERATED ALWAYS AS (NULL) STORED",
+        ),
+    );
+}
+
+#[test]
+fn a_column_compared_with_too_many_literals_gives_up() {
+    let days: Vec<String> = (1..=9).map(|d| format!("day = '2020-01-0{d}'")).collect();
+    let (a, _) = ev_update(&days.join(" OR "));
+    let (_, b) = ev_update(&days[1..].join(" OR "));
+    ev_no_witness(&a, &b, EV_TSQL, EV_PG);
+    let (a, _) = ev_update(&days[..8].join(" OR "));
+    ev_different(&a, &b.replace(" OR day = '2020-01-09'", ""));
+}
+
+/// T-SQL datetime holds multiples of 10 ms, smalldatetime whole minutes.
+#[test]
+fn a_literal_datetime_and_smalldatetime_can_hold() {
+    for (ta, lit) in [
+        ("datetime", "'2020-01-01 10:00:00.01'"),
+        ("smalldatetime", "'2020-01-01 10:01:00'"),
+    ] {
+        let (a, _) = ev_update(&format!("validto = {lit}"));
+        let (_, b) = ev_update(&format!("validto <> {lit}"));
+        let r = run_ev(
+            &a,
+            &b,
+            &EV_TSQL.replace("datetime2(7)", ta),
+            &EV_PG.replace("timestamp(6)", "timestamp(3)"),
+        );
+        assert!(witness(&r).is_some(), "{ta}: {:#?}", r.findings);
+    }
+}
+
+/// A literal cast to a finer type reaches the column as a `tval` whatever the
+/// column's own type: the witness reads the catalog's type itself.
+#[test]
+fn a_cast_literal_still_needs_a_column_that_holds_it() {
+    let pair = |lit: &str| {
+        let x = format!("validto = CAST('{lit}' AS datetime2(7))");
+        let y = format!("validto <> CAST('{lit}' AS timestamp)");
+        (ev_update(&x).0, ev_update(&y).1)
+    };
+    let pg3 = EV_PG.replace("timestamp(6)", "timestamp(3)");
+    for (ta, lit) in [
+        ("datetime", "2020-01-01 10:00:00.005"),
+        ("datetime", "1700-01-01 10:00:00"),
+        ("smalldatetime", "2020-01-01 10:00:29"),
+        ("smalldatetime", "1899-01-01 10:00:00"),
+    ] {
+        let (a, b) = pair(lit);
+        ev_no_witness(&a, &b, &EV_TSQL.replace("datetime2(7)", ta), &pg3);
+    }
+    // A column only one catalog knows.
+    let (a, b) = pair("2020-01-01 10:00:00");
+    ev_no_witness(&a, &b, "CREATE TABLE ev (id integer, flag integer);", EV_PG);
+    ev_different(&a, &b);
+}
