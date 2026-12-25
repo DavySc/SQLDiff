@@ -3067,8 +3067,6 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// A parenthesis that holds a join (`(a JOIN b ON ...)`, possibly nested)
-/// rather than a query, a call or an expression.
 /// The T-SQL temporal clause at `i`, if there is one: `FOR SYSTEM_TIME` with
 /// `AS OF x`, `FROM x TO y`, `BETWEEN x AND y`, `CONTAINED IN (x, y)` or
 /// `ALL`. Returns the positions of the clause's own words and the index after
@@ -3117,6 +3115,8 @@ fn temporal_clause(t: &[Tok], i: usize) -> Option<(Vec<usize>, usize)> {
     Some((words, end))
 }
 
+/// A parenthesis that holds a join (`(a JOIN b ON ...)`, possibly nested)
+/// rather than a query, a call or an expression.
 fn is_join_paren(t: &[Tok], open: usize) -> bool {
     if !t.get(open).is_some_and(|x| x.is(SyntaxKind::L_PAREN)) {
         return false;
