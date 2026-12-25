@@ -863,3 +863,87 @@ fn pg_variable_conflict_directive_is_per_function() {
     );
     assert_eq!(ambiguous(&both), 1, "the order does not matter");
 }
+
+const TEMPORAL_TABLES: &str = "CREATE TABLE dbo.Towns (TownID int NOT NULL, AreaID int NOT NULL);\nCREATE TABLE dbo.Areas (AreaID int NOT NULL, Title nvarchar(50) NOT NULL);";
+
+/// Every form of the T-SQL temporal clause.
+const TEMPORAL_CLAUSES: &[&str] = &[
+    "FOR SYSTEM_TIME AS OF @at",
+    "FOR SYSTEM_TIME AS OF '2020-01-01T00:00:00'",
+    "FOR SYSTEM_TIME AS OF N'2020-01-01'",
+    "FOR SYSTEM_TIME AS OF DATEADD(day, -1, @at)",
+    "FOR SYSTEM_TIME FROM @at TO @upto",
+    "FOR SYSTEM_TIME FROM '2020-01-01' TO '2021-01-01'",
+    "FOR SYSTEM_TIME BETWEEN @at AND @upto",
+    "FOR SYSTEM_TIME CONTAINED IN (@at, @upto)",
+    "FOR SYSTEM_TIME ALL",
+    "for system_time as of @at",
+];
+
+fn temporal_proc(body: &str) -> Vec<(String, String)> {
+    let sql = format!("CREATE PROCEDURE dbo.p @at datetime2(7), @upto datetime2(7) AS\n{body};");
+    check_rules(Dialect::Tsql, &sql, Some(TEMPORAL_TABLES))
+        .findings
+        .iter()
+        .filter(|f| f.rule.starts_with("bind."))
+        .map(|f| (f.rule.clone(), f.witness.clone()))
+        .collect()
+}
+
+/// The alias follows the temporal clause, with or without `AS`, and a table
+/// hint may follow it.
+#[test]
+fn tsql_alias_after_a_temporal_clause() {
+    for c in TEMPORAL_CLAUSES {
+        for (x, y) in [("AS t", "AS a"), ("t", "a"), ("AS [t]", "[a]")] {
+            for hint in ["", " WITH (NOLOCK)"] {
+                let body = format!(
+                    "SELECT t.TownID, a.Title FROM dbo.Towns {c} {x}{hint}\n\
+                     INNER JOIN dbo.Areas {c} {y}{hint} ON t.AreaID = a.AreaID\n\
+                     WHERE t.TownID > 0"
+                );
+                let found = temporal_proc(&body);
+                assert!(found.is_empty(), "{body}\n{found:?}");
+            }
+        }
+        // A comma list goes on past the clause; no alias is needed.
+        let body = format!(
+            "SELECT t.TownID, a.Title FROM dbo.Towns {c} t, dbo.Areas {c} a WHERE t.AreaID = a.AreaID"
+        );
+        let found = temporal_proc(&body);
+        assert!(found.is_empty(), "{body}\n{found:?}");
+        let body = format!("SELECT Towns.TownID FROM dbo.Towns {c} WHERE Towns.AreaID = 1");
+        let found = temporal_proc(&body);
+        assert!(found.is_empty(), "{body}\n{found:?}");
+    }
+}
+
+/// What the temporal clause does not hide: an unknown alias, an unknown
+/// column of the aliased table, and an unknown variable in the clause.
+#[test]
+fn tsql_temporal_clause_still_reports_unknown_names() {
+    for c in TEMPORAL_CLAUSES {
+        let found = temporal_proc(&format!("SELECT z.TownID FROM dbo.Towns {c} AS t"));
+        assert!(
+            found.len() == 1 && found[0].0 == "bind.unknown-alias",
+            "{c}: {found:?}"
+        );
+        let found = temporal_proc(&format!("SELECT t.Nope FROM dbo.Towns {c} t"));
+        assert!(
+            found.len() == 1 && found[0].1.contains("Nope"),
+            "{c}: {found:?}"
+        );
+    }
+    for c in [
+        "FOR SYSTEM_TIME AS OF @no",
+        "FOR SYSTEM_TIME FROM @at TO @no",
+        "FOR SYSTEM_TIME BETWEEN @no AND @upto",
+        "FOR SYSTEM_TIME CONTAINED IN (@at, @no)",
+    ] {
+        let found = temporal_proc(&format!("SELECT t.TownID FROM dbo.Towns {c} AS t"));
+        assert!(
+            found.len() == 1 && found[0].1.contains("@no"),
+            "{c}: {found:?}"
+        );
+    }
+}
