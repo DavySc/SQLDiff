@@ -110,7 +110,7 @@ Counts of each kind of door in the non-test sources, comments left out. A change
 | `sqldiff-equiv/src/equiv/eval.rs` | check | 5 |
 | `sqldiff-equiv/src/equiv/schema.rs` | check | 1 |
 | `sqldiff-equiv/src/equiv/trigger.rs` | check | 2 |
-| `sqldiff-equiv/src/equiv/xwit.rs` | check | 2 |
+| `sqldiff-equiv/src/equiv/xwit.rs` | check | 3 |
 | `sqldiff-equiv/src/rules/print.rs` | check | 4 |
 | `sqldiff-equiv/src/rules/rewrite.rs` | check | 3 |
 
